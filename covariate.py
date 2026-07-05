@@ -47,6 +47,7 @@ and set optimizer options/bounds appropriate to your problem. Also be aware that
 import numpy as np
 import warnings
 import typing
+import scipy
 import scipy.special
 import matplotlib.pyplot as plt
 import logging
@@ -320,7 +321,7 @@ class CovariateDistribution:
         if shape is None:
             fdist = distribution(loc=loc,scale=scale)
         else:
-            fdist = distribution(c=shape, loc=loc, scale=scale)
+            fdist = distribution(*shape, loc=loc, scale=scale)
 
         # compute support
         support_lb, support_ub = fdist.support()
@@ -367,9 +368,447 @@ class CovariateDistribution:
         return float(mn_logpdf)
 
 
+    @staticmethod
+    def _coerce_fit_block(value: typing.Any, expected_len: int, name: str) -> np.ndarray:
+        """
+        Coerce one fixed coefficient block to a 1D float array and validate its size.
+        """
+        arr = np.atleast_1d(np.asarray(value, dtype=float))
+        if arr.shape[0] != expected_len:
+            raise ValueError(f"{name} must have length {expected_len}, got {arr.shape[0]}")
+        return arr
+
+    @staticmethod
+    def _normalize_fixed_blocks(
+        fixed: typing.Optional[dict[str, typing.Any]],
+        floc: typing.Optional[typing.Any],
+        fmu: typing.Optional[typing.Any],
+        fc: typing.Optional[typing.Any],
+    ) -> dict[str, typing.Any]:
+        """
+        Normalize SciPy-style fixed arguments into one dictionary.
+
+        This accepts both the explicit `fixed` mapping and alias kwargs such
+        as `floc`, `fmu`, and `fc`.
+        """
+        fixed_params = {} if fixed is None else dict(fixed)
+        if floc is not None:
+            fixed_params["loc_coefficients"] = floc
+        if fmu is not None:
+            fixed_params["mu_coefficients"] = fmu
+        if fc is not None:
+            fixed_params["c"] = fc
+
+        if "loc" in fixed_params and "loc_coefficients" not in fixed_params:
+            fixed_params["loc_coefficients"] = fixed_params.pop("loc")
+        if "mu" in fixed_params and "mu_coefficients" not in fixed_params:
+            fixed_params["mu_coefficients"] = fixed_params.pop("mu")
+        if "shape" in fixed_params and "c" not in fixed_params:
+            fixed_params["c"] = fixed_params.pop("shape")
+        return fixed_params
 
     @classmethod
-    def fit(cls,
+    def _fitstart(
+        cls,
+        distribution: scipy.stats.rv_continuous,
+        y: np.ndarray,
+        features_loc: int,
+        features_mu: int,
+        has_shape: bool,
+        fixed_loc: typing.Optional[np.ndarray],
+        fixed_mu: typing.Optional[np.ndarray],
+        fixed_shape: typing.Optional[np.ndarray],
+        guess: typing.Optional[dict[str, typing.Any]],
+    ) -> tuple[dict[str, np.ndarray], int]:
+        """
+        Build an initial guess dictionary and infer shape length.
+
+        The location and mu guesses are seeded from `distribution._fitstart`
+        when the caller does not provide a guess.
+        """
+        guess = {} if guess is None else dict(guess)
+        if len(guess) == 0:
+            # use the dist (ignoring any covariates) to get first guess. For many dists _fitstart does it
+            # but for some we need to use fit...
+            if '_fitstart' in type(distribution).__dict__: # have our own _fitstart function so use that.
+                first_guess_params = distribution._fitstart(y)
+            else: # use the dist fit... Efficient would be to import the params
+                my_logger.debug("Using dist._fit to get initial guess")
+
+                first_guess_params = distribution.fit(y)
+            if has_shape and fixed_shape is None:
+                guess["c"] = np.atleast_1d(first_guess_params[0:-2])
+            if fixed_loc is None:
+                initial_loc_coef = np.zeros(features_loc)
+                initial_loc_coef[0] = first_guess_params[-2]
+                guess["loc_coefficients"] = initial_loc_coef
+            if fixed_mu is None:
+                initial_mu_coef = np.zeros(features_mu)
+                initial_mu_coef[0] = np.log(first_guess_params[-1])
+                guess["mu_coefficients"] = initial_mu_coef
+
+        if fixed_loc is None:
+            cls._normalize_fit_guess(guess, "loc_coefficients", features_loc)
+        if fixed_mu is None:
+                cls._normalize_fit_guess(guess, "mu_coefficients", features_mu)
+        if has_shape and fixed_shape is None and "c" in guess:
+            guess["c"] = np.atleast_1d(np.asarray(guess["c"], dtype=float))
+
+        if has_shape:
+            if fixed_shape is not None:
+                n_shape = int(fixed_shape.size)
+            elif "c" in guess:
+                n_shape = int(np.atleast_1d(np.asarray(guess["c"], dtype=float)).size)
+            else:
+                n_shape = 1
+            if n_shape < 1:
+                raise ValueError("Shape parameter count must be >= 1.")
+        else:
+            n_shape = 0
+
+        return guess, n_shape
+
+    @staticmethod
+    def _normalize_fit_guess(
+        guess_values: dict[str, typing.Any],
+        name: str,
+        expected_len: int,
+    ) -> None:
+        """
+        Validate or zero-pad a coefficient guess block.
+        """
+        if name not in guess_values:
+            return
+        arr = np.atleast_1d(np.asarray(guess_values[name], dtype=float))
+        if arr.shape[0] > expected_len:
+            raise ValueError(f"{name} guess must have length <= {expected_len}, got {arr.shape[0]}")
+        if arr.shape[0] < expected_len:
+            padded = np.zeros(expected_len, dtype=float)
+            padded[:arr.shape[0]] = arr
+            arr = padded
+        guess_values[name] = arr
+
+    @staticmethod
+    def _reduce_func(
+        guess: dict[str, typing.Any],
+        features_loc: int,
+        features_mu: int,
+        y: np.ndarray,
+        X_loc: np.ndarray,
+        X_mu: np.ndarray,
+        weights: typing.Optional[np.ndarray],
+        distribution: scipy.stats.rv_continuous,
+        check_support: bool,
+        penalty_out_support: typing.Optional[float],
+        penalty_infinite_pdf: typing.Optional[float],
+        fixed_loc: typing.Optional[np.ndarray],
+        fixed_mu: typing.Optional[np.ndarray],
+        fixed_shape: typing.Optional[np.ndarray],
+        has_shape: bool,
+        n_shape: int,
+    ) -> tuple[np.ndarray, typing.Callable, typing.Callable, tuple]:
+        """
+        Build SciPy-like fit components for the reduced optimizer problem.
+
+        Args:
+            guess: Starting values for free blocks. Expected keys are
+                'loc_coefficients', 'mu_coefficients', and/or 'c'.
+            features_loc: Number of location coefficients in each block.
+            features_mu: Number of mu coefficients in each block.
+            y: Observations being fitted.
+            X_loc: Design matrix used to form the location predictor.
+            X_mu: Design matrix used to form the mu/log-scale predictor.
+            weights: Optional observation weights.
+            distribution: scipy.stats distribution used for the likelihood.
+            check_support: Whether support violations should be penalized.
+            penalty_out_support: Penalty for out-of-support observations.
+            penalty_infinite_pdf: Penalty for non-finite logpdf values.
+            fixed_loc: Fixed location coefficient block, or None if free.
+            fixed_mu: Fixed mu coefficient block, or None if free.
+            fixed_shape: Fixed shape block, or None if free.
+            has_shape: True when the base distribution has shape parameters.
+            n_shape: Number of shape values being fitted.
+
+        Returns:
+            start: Initial optimizer vector for the free blocks.
+            func: Objective callable taking the reduced vector plus args.
+            restore: Callable that expands a reduced vector back to full
+                [loc, mu, shape] blocks.
+            args: Extra positional arguments for the objective.
+
+        Notes:
+            This mirrors SciPy's reduction step, but it works on covariate
+            coefficient blocks rather than scalar distribution parameters, so
+            the bundle is adapted to covariate-specific packing/unpacking.
+        """
+        free_parts = []
+        if fixed_loc is None:
+            free_parts.append(np.asarray(guess.get("loc_coefficients", np.zeros(features_loc)), dtype=float))
+        if fixed_mu is None:
+            free_parts.append(np.asarray(guess.get("mu_coefficients", np.zeros(features_mu)), dtype=float))
+        if has_shape and fixed_shape is None:
+            free_parts.append(np.atleast_1d(np.asarray(guess.get("c", np.zeros(n_shape)), dtype=float)))
+        start = np.concatenate(free_parts) if free_parts else np.array([], dtype=float)
+
+        def restore(free_params: np.ndarray):
+            return CovariateDistribution._expand_fit(
+                free_params,
+                fixed_loc=fixed_loc,
+                fixed_mu=fixed_mu,
+                fixed_shape=fixed_shape,
+                features_loc=features_loc,
+                features_mu=features_mu,
+                has_shape=has_shape,
+                n_shape=n_shape,
+            )
+        func = CovariateDistribution._penalized_nnlf
+        args = (
+            y,
+            X_loc,
+            X_mu,
+            weights,
+            distribution,
+            check_support,
+            penalty_out_support,
+            penalty_infinite_pdf,
+            fixed_loc,
+            fixed_mu,
+            fixed_shape,
+            features_loc,
+            features_mu,
+            has_shape,
+            n_shape,
+        )
+        return start, func, restore, args
+
+    @staticmethod
+    def _expand_fit(
+        free_params: np.ndarray,
+        *,
+        fixed_loc: typing.Optional[np.ndarray],
+        fixed_mu: typing.Optional[np.ndarray],
+        fixed_shape: typing.Optional[np.ndarray],
+        features_loc: int,
+        features_mu: int,
+        has_shape: bool,
+        n_shape: int,
+    ) -> tuple[np.ndarray, np.ndarray, typing.Optional[np.ndarray]]:
+        """
+        Reconstruct full [loc, mu, shape] parameters from the reduced vector.
+
+        This is the covariate-specific counterpart to SciPy's restore step:
+        it expands coefficient blocks back into full parameter blocks before
+        the likelihood is evaluated.
+
+        Args:
+            free_params: Reduced optimizer vector containing only free blocks.
+            fixed_loc: Fixed location coefficient block, or None if free.
+            fixed_mu: Fixed mu coefficient block, or None if free.
+            fixed_shape: Fixed shape block, or None if free.
+            features_loc: Number of location coefficients in the block.
+            features_mu: Number of mu coefficients in the block.
+            has_shape: True when the distribution has shape parameters.
+            n_shape: Number of shape values being fitted.
+
+        Returns:
+            loc_coef, mu_coef, shape: Full coefficient blocks in model space.
+        """
+        free_params = np.asarray(free_params, dtype=float).ravel()
+        pos = 0
+        if fixed_loc is None:
+            loc_coef = free_params[pos:pos + features_loc]
+            pos += features_loc
+        else:
+            loc_coef = fixed_loc
+        if fixed_mu is None:
+            mu_coef = free_params[pos:pos + features_mu]
+            pos += features_mu
+        else:
+            mu_coef = fixed_mu
+        if has_shape:
+            if fixed_shape is None:
+                shape = free_params[pos:pos + n_shape]
+                pos += n_shape
+            else:
+                shape = fixed_shape
+        else:
+            shape = None
+        if pos != free_params.size:
+            raise ValueError("Internal error reconstructing parameters in fit.")
+        return loc_coef, mu_coef, shape
+
+    @classmethod
+    def _penalized_nnlf(
+        cls,
+        free_params: np.ndarray,
+        y: np.ndarray,
+        X_loc: np.ndarray,
+        X_mu: np.ndarray,
+        weights: typing.Optional[np.ndarray],
+        distribution: scipy.stats.rv_continuous,
+        check_support: bool,
+        penalty_out_support: typing.Optional[float],
+        penalty_infinite_pdf: typing.Optional[float],
+        fixed_loc: typing.Optional[np.ndarray],
+        fixed_mu: typing.Optional[np.ndarray],
+        fixed_shape: typing.Optional[np.ndarray],
+        features_loc: int,
+        features_mu: int,
+        has_shape: bool,
+        n_shape: int,
+    ) -> float:
+        """
+        Expand the reduced fit vector and evaluate the penalized log-likelihood.
+
+        SciPy uses a closely related helper name; here the implementation is
+        adapted to rebuild covariate coefficient blocks before calling
+        `mean_nll`.
+
+        Args:
+            free_params: Reduced optimizer vector.
+            y: Observations being fitted.
+            X_loc: Design matrix for location.
+            X_mu: Design matrix for mu/log-scale.
+            weights: Optional sample weights.
+            distribution: scipy.stats distribution used for likelihood eval.
+            check_support: Whether to penalize out-of-support values.
+            penalty_out_support: Penalty used for support violations.
+            penalty_infinite_pdf: Penalty used for non-finite pdf values.
+            fixed_loc: Fixed location coefficients, or None if free.
+            fixed_mu: Fixed mu coefficients, or None if free.
+            fixed_shape: Fixed shape block, or None if free.
+            features_loc: Number of location coefficients.
+            features_mu: Number of mu coefficients.
+            has_shape: True when the distribution has shape parameters.
+            n_shape: Number of shape values being fitted.
+
+        Returns:
+            Mean penalized negative log-likelihood for the current parameter set.
+        """
+        loc_coef, mu_coef, shape = cls._expand_fit(
+            free_params,
+            fixed_loc=fixed_loc,
+            fixed_mu=fixed_mu,
+            fixed_shape=fixed_shape,
+            features_loc=features_loc,
+            features_mu=features_mu,
+            has_shape=has_shape,
+            n_shape=n_shape,
+        )
+        if has_shape:
+            full_params = np.concatenate([np.atleast_1d(loc_coef), np.atleast_1d(mu_coef), np.atleast_1d(shape)])
+            sizes = (features_loc, features_mu, n_shape)
+        else:
+            full_params = np.concatenate([np.atleast_1d(loc_coef), np.atleast_1d(mu_coef)])
+            sizes = (features_loc, features_mu, 0)
+        return cls.mean_nll(
+            full_params,
+            y,
+            sizes,
+            X_loc,
+            X_mu,
+            weights=weights,
+            distribution=distribution,
+            check_support=check_support,
+            penalty_out_support=penalty_out_support,
+            penalty_infinite_pdf=penalty_infinite_pdf,
+        )
+
+    @staticmethod
+    def _finalize_fit(
+        *,
+        resultObj: scipy.optimize.OptimizeResult,
+        y: np.ndarray,
+        X_loc: np.ndarray,
+        X_mu: np.ndarray,
+        weights: typing.Optional[np.ndarray],
+        distribution: scipy.stats.rv_continuous,
+        fixed_loc: typing.Optional[np.ndarray],
+        fixed_mu: typing.Optional[np.ndarray],
+        fixed_shape: typing.Optional[np.ndarray],
+        features_loc: int,
+        features_mu: int,
+        has_shape: bool,
+        n_shape: int,
+        raise_error: bool,
+    ) -> tuple["CovariateDistribution", dict]:
+        """
+        Convert the optimizer result into a fitted distribution and summary dict.
+
+        Args:
+            resultObj: scipy.optimize result object from the fit.
+            y: Observations used for the fit.
+            X_loc: Location design matrix.
+            X_mu: Mu/log-scale design matrix.
+            weights: Optional sample weights.
+            distribution: scipy.stats distribution used for the fit.
+            fixed_loc: Fixed location coefficients, or None if free.
+            fixed_mu: Fixed mu coefficients, or None if free.
+            fixed_shape: Fixed shape block, or None if free.
+            features_loc: Number of location coefficients.
+            features_mu: Number of mu coefficients.
+            has_shape: True when the distribution has shape parameters.
+            n_shape: Number of shape values being fitted.
+            raise_error: Whether to raise on optimization failure.
+
+        Returns:
+            A fitted CovariateDistribution and a summary dictionary.
+        """
+        loc_coefficients, mu_coefficients, dist_shape = CovariateDistribution._expand_fit(
+            resultObj.x,
+            fixed_loc=fixed_loc,
+            fixed_mu=fixed_mu,
+            fixed_shape=fixed_shape,
+            features_loc=features_loc,
+            features_mu=features_mu,
+            has_shape=has_shape,
+            n_shape=n_shape,
+        )
+        neg_log_likelihood = resultObj.fun * len(y)
+        AIC = 2 * (len(np.atleast_1d(resultObj.x))) + 2 * neg_log_likelihood
+        cov_dist = CovariateDistribution(dist_shape, X_loc, X_mu, loc_coefficients, mu_coefficients,
+                                         distribution=distribution)
+        if weights is not None:
+            ks_result = None
+        else:
+            u = cov_dist.compute_pit(y, X_loc, X_mu)
+            order = np.argsort(u)
+            u_sorted = u[order]
+            ks_result = float(scipy.stats.kstest(u_sorted, scipy.stats.uniform.cdf).pvalue)
+
+        if not resultObj.success:
+            message = "Minimization failed: " + resultObj.message + ". Try providing a better initial guess or adjusting optimization options."
+            if raise_error:
+                raise ValueError(message)
+            neg_log_likelihood = np.nan
+            ks_result = np.nan
+            AIC = np.nan
+            if fixed_loc is None:
+                loc_coefficients[:] = np.nan
+            if fixed_mu is None:
+                mu_coefficients[:] = np.nan
+            if has_shape and fixed_shape is None:
+                dist_shape = np.nan
+            cov_dist = CovariateDistribution(dist_shape, X_loc, X_mu, loc_coefficients, mu_coefficients,
+                                             distribution=distribution)
+            my_logger.warning(message)
+
+        fit_info = dict(
+            n_samples=len(y),
+            n_params=len(np.atleast_1d(resultObj.x)),
+            neg_log_likelihood=neg_log_likelihood,
+            AIC=AIC,
+            KS=ks_result,
+            success=resultObj.success,
+            message=resultObj.message,
+            resultObj=resultObj,
+        )
+        return cov_dist, fit_info
+
+
+
+    @classmethod
+    def fit_old(cls,
         distribution: scipy.stats.rv_continuous,
         y: np.ndarray,
         X_loc: typing.Optional[np.ndarray] = None,
@@ -580,6 +1019,212 @@ class CovariateDistribution:
 
 
         return cov_dist,fit_info
+
+    @classmethod
+    def fit(cls,
+        distribution: scipy.stats.rv_continuous,
+        y: np.ndarray,
+        X_loc: typing.Optional[np.ndarray] = None,
+        X_mu: typing.Optional[np.ndarray] = None,
+        guess: typing.Optional[dict] = None,
+        weights: typing.Optional[np.ndarray] = None,
+        check_support: bool = True,
+        return_params: bool = False,
+        raise_error: bool = True,
+        penalty_out_support: typing.Optional[float] = None,
+        penalty_infinite_pdf: typing.Optional[float] = None,
+        **kwds
+    ) -> tuple[typing.Self,dict]|tuple[np.ndarray,np.ndarray,np.ndarray,float,float,float]:
+        """
+        Fit distribution with covariates to data and return fitted parameters plus diagnostics.
+
+        Args:
+            distribution: scipy.stats distribution to use (default: norm)
+            y: Observations (1D array)
+            X_loc: Design matrix for location. If None, a column of ones is used.
+            X_mu: Design matrix for mu (log scale). If None, set to X_loc.
+            guess: Initial parameter guesses as a dict with keys
+                'loc_coefficients', 'mu_coefficients', and/or 'c'.
+                Unlike scipy.stats.fit, shape guesses are supplied here rather than
+                as positional args, because the model fits coefficient blocks against
+                design matrices rather than scalar distribution params.
+            weights: Optional observation weights array.
+            check_support: Whether to penalize out-of-support values (default: True).
+            return_params: If True, return parameter arrays instead of a fitted object.
+            raise_error: If True, raise if optimization fails (default: True).
+            penalty_out_support: Support penalty passed to the objective.
+            penalty_infinite_pdf: Penalty for non-finite logpdf values.
+            **kwds: scipy.stats-style fixed-parameter keywords and scipy.optimize.minimize
+                options. The following are intercepted and consumed before the remainder
+                is forwarded to scipy.optimize.minimize:
+                    - fixed (dict): fixed parameter blocks with keys
+                      'loc_coefficients', 'mu_coefficients', and/or 'c'.
+                    - floc: fixed location coefficient block
+                      (alias for fixed['loc_coefficients']).
+                    - fmu: fixed mu (log-scale) coefficient block
+                      (alias for fixed['mu_coefficients']).
+                    - fc: fixed shape value (alias for fixed['c']).
+                These mirror the scipy.stats convention of passing ``floc``/``fscale``
+                as keyword arguments rather than positional parameters.
+
+        Returns:
+            CovariateDistribution and fit_info dict, or parameter tuple when return_params=True.
+
+        Returns fields:
+            n_samples: number of samples used to fit the data
+            n_params: total number of fitted free parameters
+            neg_log_likelihood: negative log likelihood for best fit
+            AIC: Akaike Information Criterion for the fitted model
+            KS: KS test result
+            success: True if optimizer converged successfully, False otherwise
+            message: Message from optimization
+            resultObj: Full result object from scipy.optimize.minimize
+
+        Notes:
+            - Fixed coefficients currently apply to whole blocks, not individual elements.
+            - `n_params` and AIC use only the number of free (optimized) parameters.
+            - If no parameters are free, optimization is skipped and likelihood is evaluated once.
+        """
+        # check for specialist fit method -- if found throw error.
+        if 'fit' in type(distribution).__dict__ and (distribution.name not in   ['norm','pearson3']):
+            raise TypeError(f"Distribution {distribution.name} has a specialised fit method. Covariate fitting will need modification to support this.")
+            # pearson3 and norm seem to work OK.
+
+        # Extract scipy.stats-style fixed-parameter kwargs before forwarding the
+        # remainder to scipy.optimize.minimize.
+        fixed = kwds.pop("fixed", None)
+        floc = kwds.pop("floc", None)
+        fmu = kwds.pop("fmu", None)
+        fc = kwds.pop("fc", None)
+
+        # 1) Normalize fit keywords and establish the working design matrices.
+        #    This keeps the public call SciPy-like while still supporting covariates.
+        fixed_params = cls._normalize_fixed_blocks(fixed, floc, fmu, fc)
+        y = np.asarray(y)
+        n_samples = y.shape[0]
+        if X_loc is None:
+            X_loc = np.ones((n_samples, 1))
+        if X_mu is None:
+            X_mu = X_loc
+        features_loc = X_loc.shape[1]
+        features_mu = X_mu.shape[1]
+        has_shape = distribution.shapes is not None
+
+        # Handle Missing data
+
+        indx = ~np.isnan(y)
+        y = y[indx]
+        X_loc = X_loc[indx, :]
+        X_mu = X_mu[indx, :]
+        if weights is not None:
+            weights = weights[indx]
+
+
+        # 2) Coerce fixed blocks to the expected shapes and validate them early.
+        #    Only the blocks being optimized need rank checks.
+        fixed_loc = fixed_params.get("loc_coefficients", None)
+        fixed_mu = fixed_params.get("mu_coefficients", None)
+        fixed_shape = fixed_params.get("c", None)
+        if fixed_loc is not None:
+            fixed_loc = cls._coerce_fit_block(fixed_loc, features_loc, "loc_coefficients")
+        if fixed_mu is not None:
+            fixed_mu = cls._coerce_fit_block(fixed_mu, features_mu, "mu_coefficients")
+        if fixed_shape is not None:
+            fixed_shape = np.atleast_1d(np.asarray(fixed_shape, dtype=float))
+            if fixed_shape.size == 0:
+                raise ValueError("c/shape fixed value cannot be empty.")
+        if (fixed_shape is not None) and not has_shape:
+            raise ValueError("This distribution has no shape parameter, but a fixed c/shape was supplied.")
+        if fixed_loc is None and np.linalg.matrix_rank(X_loc) < features_loc:
+            raise ValueError(f"X_loc has collinearity (rank < {features_loc}). Remove redundant features or fix coefficients.")
+        if fixed_mu is None and np.linalg.matrix_rank(X_mu) < features_mu:
+            raise ValueError(f"X_mu has collinearity (rank < {features_mu}). Remove redundant features or fix coefficients.")
+
+        # 3) Build the starting point for the free parameters and work out how
+        #    many shape values are being fitted.
+        guess, n_shape = cls._fitstart(
+            distribution,
+            y,
+            features_loc,
+            features_mu,
+            has_shape,
+            fixed_loc,
+            fixed_mu,
+            fixed_shape,
+            guess,
+        )
+
+        print(distribution.name,guess)
+
+        # 4) Reduce the full coefficient blocks to the optimizer vector.
+        initial_guess, func, restore, args = cls._reduce_func(
+            guess,
+            features_loc,
+            features_mu,
+            y,
+            X_loc,
+            X_mu,
+            weights,
+            distribution,
+            check_support,
+            penalty_out_support,
+            penalty_infinite_pdf,
+            fixed_loc,
+            fixed_mu,
+            fixed_shape,
+            has_shape,
+            n_shape,
+        )
+        n_params = len(initial_guess)
+
+        if n_params == 0:
+            # Degenerate case: everything is fixed, so there is nothing to optimize.
+            resultObj = scipy.optimize.OptimizeResult(
+                x=np.array([], dtype=float),
+                fun=func(np.array([], dtype=float), *args),
+                success=True,
+                message="All parameters fixed; optimization skipped.",
+                nit=0,
+                nfev=1,
+            )
+        else:
+            # 6) Optimize only the free parameter vector.
+            resultObj = scipy.optimize.minimize(func, initial_guess, args=args, **kwds)
+            if not resultObj.success:
+                kwargs_try = kwds.copy()
+                kwargs_try.update(method='CG', options=dict(maxiter=2000))
+                my_logger.warning(
+                    f"Initial optimization failed for {distribution.name}: {resultObj.message}. Trying again with zero initial guess and CG method."
+                )
+                resultObj = scipy.optimize.minimize(func, np.zeros_like(initial_guess), args=args, **kwargs_try)
+
+        # 7) Convert optimizer output into a fitted object plus summary dict.
+        cov_dist, fit_info = cls._finalize_fit(
+            resultObj=resultObj,
+            y=y,
+            X_loc=X_loc,
+            X_mu=X_mu,
+            weights=weights,
+            distribution=distribution,
+            fixed_loc=fixed_loc,
+            fixed_mu=fixed_mu,
+            fixed_shape=fixed_shape,
+            features_loc=features_loc,
+            features_mu=features_mu,
+            has_shape=has_shape,
+            n_shape=n_shape,
+            raise_error=raise_error,
+        )
+        if return_params:
+            return (
+                cov_dist.loc_coefficients,
+                cov_dist.mu_coefficients,
+                cov_dist.shape,
+                fit_info["AIC"],
+                fit_info["neg_log_likelihood"],
+                fit_info["KS"],
+            )
+        return cov_dist, fit_info
 
 
 
@@ -1156,3 +1801,244 @@ if __name__ == "__main__":
 
     qq_plt_norm = norm_dist.qq_pit_plot(norm_y,X_loc,X_mu,num='norm')
     qq_plt_norm['fig'].suptitle('Normal')
+
+        # ------------------------------------------------------------------
+    # Helper-method self-tests
+    # ------------------------------------------------------------------
+    # These assertions exercise the private class helpers directly so the
+    # parameter packing / unpacking logic stays easy to understand and safe to
+    # change.
+
+    # _normalize_fixed_blocks should merge aliases into the canonical keys.
+    fixed_norm = CovariateDistribution._normalize_fixed_blocks(
+        dict(loc=[1.0], shape=[2.0, 3.0]),
+        floc=None,
+        fmu=None,
+        fc=None,
+    )
+    assert np.allclose(fixed_norm["loc_coefficients"], np.array([1.0]))
+    assert np.allclose(fixed_norm["c"], np.array([2.0, 3.0]))
+
+    # _coerce_fit_block: exact-length inputs should round-trip unchanged.
+    block = CovariateDistribution._coerce_fit_block([1.0, 2.0], 2, 'loc_coefficients')
+    assert np.allclose(block, np.array([1.0, 2.0]))
+
+    # _coerce_fit_block: overlong inputs should fail loudly.
+    try:
+        CovariateDistribution._coerce_fit_block([1.0, 2.0, 3.0], 2, 'loc_coefficients')
+        raise AssertionError('Expected _coerce_fit_block to reject overlong input')
+    except ValueError:
+        pass
+
+    # _fitstart should pad guesses and infer shape length from the guess.
+    guess0, n_shape0 = CovariateDistribution._fitstart(
+        scipy.stats.genextreme,
+        np.array([1.0, 2.0, 3.0]),
+        features_loc=2,
+        features_mu=2,
+        has_shape=True,
+        fixed_loc=None,
+        fixed_mu=None,
+        fixed_shape=None,
+        guess={'loc_coefficients': np.array([4.0]), 'mu_coefficients': np.array([5.0]), 'c': np.array([0.1, 0.2])},
+    )
+    assert np.allclose(guess0['loc_coefficients'], np.array([4.0, 0.0]))
+    assert np.allclose(guess0['mu_coefficients'], np.array([5.0, 0.0]))
+    assert np.allclose(guess0['c'], np.array([0.1, 0.2]))
+    assert n_shape0 == 2
+
+    # _normalize_fit_guess: short coefficient vectors are padded with zeros.
+    guess = {'loc_coefficients': np.array([4.0])}
+    CovariateDistribution._normalize_fit_guess(guess, 'loc_coefficients', 3)
+    assert np.allclose(guess['loc_coefficients'], np.array([4.0, 0.0, 0.0]))
+
+    # _normalize_fit_guess: exact-length vectors are preserved, missing keys
+    # are left untouched, and overlong vectors raise.
+    guess = {'mu_coefficients': np.array([5.0, 6.0])}
+    CovariateDistribution._normalize_fit_guess(guess, 'mu_coefficients', 2)
+    assert np.allclose(guess['mu_coefficients'], np.array([5.0, 6.0]))
+    guess = {'other': np.array([1.0])}
+    CovariateDistribution._normalize_fit_guess(guess, 'mu_coefficients', 2)
+    assert np.allclose(guess['other'], np.array([1.0]))
+    try:
+        CovariateDistribution._normalize_fit_guess({'mu_coefficients': np.array([1.0, 2.0, 3.0])}, 'mu_coefficients', 2)
+        raise AssertionError('Expected _normalize_fit_guess to reject overlong input')
+    except ValueError:
+        pass
+
+    # _reduce_func and _expand_fit: the reduced vector should map
+    # straight back to the full parameter blocks.
+    reduced, func, restore, args = CovariateDistribution._reduce_func(
+        dict(loc_coefficients=np.array([1.0, 2.0]), mu_coefficients=np.array([3.0]), c=np.array([4.0, 5.0])),
+        features_loc=2,
+        features_mu=1,
+        y=np.array([1.0, 2.0]),
+        X_loc=np.ones((2, 2)),
+        X_mu=np.ones((2, 1)),
+        weights=None,
+        distribution=scipy.stats.genextreme,
+        check_support=True,
+        penalty_out_support=None,
+        penalty_infinite_pdf=None,
+        fixed_loc=None,
+        fixed_mu=None,
+        fixed_shape=None,
+        has_shape=True,
+        n_shape=2,
+    )
+    assert np.allclose(reduced, np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
+    assert callable(func)
+    assert callable(restore)
+    assert len(args) == 15
+    restored = restore(reduced)
+    assert np.allclose(restored[0], np.array([1.0, 2.0]))
+    assert np.allclose(restored[1], np.array([3.0]))
+    assert np.allclose(restored[2], np.array([4.0, 5.0]))
+
+    loc, mu, shape = CovariateDistribution._expand_fit(
+        np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
+        fixed_loc=None,
+        fixed_mu=None,
+        fixed_shape=None,
+        features_loc=2,
+        features_mu=1,
+        has_shape=True,
+        n_shape=2,
+    )
+    assert np.allclose(loc, np.array([1.0, 2.0]))
+    assert np.allclose(mu, np.array([3.0]))
+    assert np.allclose(shape, np.array([4.0, 5.0]))
+
+    # _expand_fit: mixed fixed/free blocks should splice fixed values in.
+    loc, mu, shape = CovariateDistribution._expand_fit(
+        np.array([7.0, 8.0]),
+        fixed_loc=None,
+        fixed_mu=np.array([11.0]),
+        fixed_shape=np.array([12.0, 13.0]),
+        features_loc=2,
+        features_mu=1,
+        has_shape=True,
+        n_shape=2,
+    )
+    assert np.allclose(loc, np.array([7.0, 8.0]))
+    assert np.allclose(mu, np.array([11.0]))
+    assert np.allclose(shape, np.array([12.0, 13.0]))
+
+    # _penalized_nnlf: verify the reduced vector is expanded before mean_nll is called.
+    old_mean_nll = CovariateDistribution.mean_nll
+    calls = []
+
+    def fake_mean_nll(params, y, sizes, X_loc, X_mu, **kwargs):
+        calls.append((np.asarray(params).copy(), tuple(sizes)))
+        return float(np.sum(params))
+
+    CovariateDistribution.mean_nll = staticmethod(fake_mean_nll)
+    try:
+        value = CovariateDistribution._penalized_nnlf(
+            np.array([1.0]),
+            y=np.array([1.0]),
+            X_loc=np.ones((1, 1)),
+            X_mu=np.ones((1, 1)),
+            weights=None,
+            distribution=scipy.stats.norm,
+            check_support=True,
+            penalty_out_support=None,
+            penalty_infinite_pdf=None,
+            fixed_loc=None,
+            fixed_mu=np.array([20.0]),
+            fixed_shape=np.array([30.0]),
+            features_loc=1,
+            features_mu=1,
+            has_shape=True,
+            n_shape=1,
+        )
+        assert np.isclose(value, 51.0)
+        assert len(calls) == 1
+        assert np.allclose(calls[0][0], np.array([1.0, 20.0, 30.0]))
+        assert calls[0][1] == (1, 1, 1)
+    finally:
+        CovariateDistribution.mean_nll = old_mean_nll
+
+    print('Helper-method self-tests passed')
+
+    # Fixed-parameter self-tests for the new fit path.
+    fixed_fit, fixed_info = CovariateDistribution.fit(
+        scipy.stats.genextreme,
+        gev_y,
+        X_loc=X_loc,
+        X_mu=X_mu,
+        fixed=dict(
+            loc_coefficients=true_loc_coef,
+            mu_coefficients=true_mu_coef,
+        ),
+        guess=dict(c=0.0),
+        method='Nelder-Mead',
+        options=dict(maxiter=500),
+    )
+    assert np.allclose(fixed_fit.loc_coefficients, true_loc_coef)
+    assert np.allclose(fixed_fit.mu_coefficients, true_mu_coef)
+    assert np.isfinite(fixed_fit.shape)
+    assert fixed_info["success"]
+    assert fixed_info["resultObj"].nfev >= 1
+
+    all_fixed_fit, all_fixed_info = CovariateDistribution.fit(
+        scipy.stats.norm,
+        np.random.normal(size=n_samples),
+        X_loc=X_loc,
+        X_mu=X_mu,
+        fixed=dict(
+            loc_coefficients=np.array([0.0, 0.0]),
+            mu_coefficients=np.array([0.0, 0.0]),
+        ),
+    )
+    assert np.allclose(all_fixed_fit.loc_coefficients, np.array([0.0, 0.0]))
+    assert np.allclose(all_fixed_fit.mu_coefficients, np.array([0.0, 0.0]))
+    assert all_fixed_info["success"]
+    assert all_fixed_info["resultObj"].nfev == 1
+
+    ## let's try some distributions without covariates. And then check we get right results.
+    ## Will do all free then freeze the location and scale based on the params.
+    ## Should get same results (to float equality)
+
+    dists= [scipy.stats.norm,
+                     scipy.stats.genextreme,scipy.stats.pearson3, scipy.stats.argus]
+    # ones that do not work are gamma, lognorm, chi
+    kwrds = {scipy.stats.gamma.name:dict(method='Nelder-Mead',options=dict(maxiter=1000,tol=1e-4))}
+    # ones that do not work scipy.stats.lognorm, scipy.stats.expon,scipy.stats.gamma,
+
+    loc = 10
+    scale = 5
+    n_samples=1000
+    rtol = 1e-2
+
+    for dist in dists:
+
+        # make some shapes -- setting them to 0.1
+        if dist.shapes is None:
+            shape_args=()
+        else:
+            shape_names = [a.strip() for a in dist.shapes.split(',')]
+            shape_args = list([0.5]*len(shape_names))
+            #if len(shape_args) == 1:
+            #    shape_args = shape_args[0] # unpack single shape to scalar
+
+
+
+
+        data = dist.rvs(*shape_args,loc=loc,scale=scale,size=n_samples)
+        fit_std = dist.fit(data)
+        print("std ",dist.name,fit_std)
+        keywords= kwrds.get(dist.name,{})
+        fit_dist, fit_info = CovariateDistribution.fit(dist,data,**keywords)
+        print("fit ",dist.name,fit_dist.shape,fit_dist.loc_coefficients,np.exp(fit_dist.mu_coefficients))
+        assert  np.allclose(fit_dist.loc_coefficients, np.array([fit_std[-2]]),rtol=rtol)
+        assert  np.allclose(np.exp(fit_dist.mu_coefficients), np.array([fit_std[-1]]),rtol=rtol)
+        if dist.shapes is not None:
+            assert np.allclose(fit_dist.shape, fit_std[0:-2],rtol=0.1)
+
+
+
+
+
+
+    print("covariate.py self-tests passed")
