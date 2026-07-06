@@ -102,13 +102,12 @@ coarse=4
 
 extra_args+=" --dask --min_fract_avg 0.75 --threshold 1.0 "
 base_submit_args=" --json_submit_file ${AUSRAIN}/config_files/process_reflectivity.json --submit"
-to_rain=""
 if [[ $calibration == "melbourne" ]] ; then
-    to_rain=" --to_rain 0.0271 0.650"
+    to_rain=" 0.0271 0.650"
 elif [[ $calibration == "Grim" ]] ; then
-    to_rain=" --to_rain 0.0224 0.670"
+    to_rain=" 0.0224 0.670"
 elif [[ $calibration == "brisbane" ]] ; then
-    to_rain=" --to_rain 0.0256 0.688"
+    to_rain=" 0.0256 0.688"
 else
     echo "Unknown calibration $calibration"
     exit 1
@@ -151,7 +150,7 @@ for year in $(seq "${year_start}" "${year_end}"); do # parallel jobs -- one for 
   job_name=ref_${year}_${name}
   submit_args="${base_submit_args}" # copy base submit args
   submit_args+=" --job_name ${job_name}  --log_base ${pbs_log_file}"
-  cmd="process_reflectivity.py ${site} ${root_dir}/$name $extra_args  --years ${year} --log_file ${run_log_file} $*"
+  cmd="process_reflectivity.py ${site} ${to_rain} ${root_dir}/$name $extra_args  --years ${year} --log_file ${run_log_file} $*"
   cmd+=${submit_args}
   job_id=$($cmd)
   stat=$?
