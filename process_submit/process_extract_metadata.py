@@ -171,6 +171,8 @@ def read_ppi_meta(file: pathlib.Path) -> xarray.Dataset:
     ds_first = ds_first.drop_vars([ref_var])# drop here BEFORE drop_dims check below means corrected_reflectivity is not dropped.
     # We just want its attributes, though.
     calib_off = xarray.DataArray(float(ref.attrs.pop('calibration_offset', np.nan))).assign_attrs(ref.attrs)
+    if ref.attrs.get('calibration_comment', '') in ['time period not found in cal file']:
+        calib_off = np.nan # no calibration offset found.
     # Find vars that have time or sweep in their dims and drop them in future reads.
     drop_dims = {'time', 'sweep'}  # variable get dropped if they have these dims and are not in vars_to_keep
     drop_vars = [v for v in ds_first.data_vars if
@@ -279,5 +281,5 @@ if __name__ == "__main__":
             dataset += [ds]
         # now processed a years' worth of files.
         # concat them all together and write out
-        dd=ausLib.concat_Dataset(dataset,'time',-32768)
+        dd=ausLib.concat_Dataset(dataset,'time')
         ausLib.write_out(dd, outfile, extra_attrs=extra_attrs)

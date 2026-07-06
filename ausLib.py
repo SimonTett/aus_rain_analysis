@@ -1965,13 +1965,15 @@ def write_out(
         data[time_dim].attrs.pop("units", None)
         data[time_dim].encoding.update(units=time_unit, dtype='float64')
     # deal with per variable encodings for type.
+    encoding=dict()
     for var in data.data_vars:
-        if data[var].dtype.kind ==  'm':# timedelta.
-            data[var].encoding['units']='nanoseconds'
-        # deal with ints & strings with missin data
-        fill_value = data[var].encoding.get('_FileValue')
-        if fill_value:
-            data[var]=data[var].fillna(fill_value)
+        enc = {}
+        kind = data[var].dtype.kind
+        if kind ==  'm':# timedelta.
+            enc['units']='nanoseconds'
+        if len(enc) > 0:
+            encoding[var] = enc
+
 
     data.encoding.update(zlib=True, complevel=4)
     
@@ -1979,10 +1981,11 @@ def write_out(
     data.attrs.update(extra_attrs)
     # add attributes for host, path and UTC time so we can (later) where file came from.
     attrs=dict(hostname=hostname, path=str(outpath))
-    data.attrs.update(attrs)
+    data.attrs.update(attrs,)
+    # extract encodings from attrs. For now the on
     # make dir for output
     outpath.parent.mkdir(exist_ok=True, parents=True)
-    data.to_netcdf(outpath, mode='w', format='NETCDF4', unlimited_dims=['time'])
+    data.to_netcdf(outpath, mode='w', format='NETCDF4', unlimited_dims=['time'],encoding=encoding)
     if not outpath.exists():
         raise ValueError(f'Failed to write data {outpath}')
     my_logger.debug(f'Wrote data to {outpath}')
@@ -2211,37 +2214,85 @@ def fix_levels(radar_field:xarray.DataArray,levels:np.dtype[float|int]) -> xarra
 
 def concat_Dataset(datasets:list[xarray.Dataset],
                    concat_dim:str,
-                   fill_value:int) -> xarray.Dataset:
+                   fill_value_int:int = -32768,
+                   fill_value_str:str = 'Null',
+                   fill_value_bool:bool  = False
+                   #fill_value_fp:float = np.nan
+                   ) -> xarray.Dataset:
 
 
     """
-    Concat datasets. Handling missing datat fro ints and strings 
+    Concat datasets. Handling missing datat for ints and strings.  Will modify input datasets via potentially fixing
+      types of datarrays.
 
     """
     
-    # check nothing has a value == fill_value and extract types.
-    dtypes=dict()
+    # setup dict of fill values
+    default_fill_values= dict(i=fill_value_int,f=np.nan,
+                              S=fill_value_str,U=fill_value_str,b=fill_value_bool,m=np.timedelta64('NaT'))
+    fill_values=dict()
+    dtypes = dict()
     for ds in datasets:
-        for var in ds.data_vars:
-            if (ds[var] == fill_value).any():
-                raise ValueError(f"Var: {var} contains {fill_value}")
-            dtype = ds[var].dtype
-            if dtype.kind == 'i':
-                da = da[var].astype(str(dtype).capitilize())
-                da.encoding('_FillValue']=fill_value
-            elif dtype.kind in ['S','U']:
-                da = da[var].astype('string')
-                da.encoding('_FillValue']='Null'
-            else:
-                pass
+        my_logger.debug(f'Processing {ds.time[0].dt.strftime("%Y-%m-%d").item()} to {ds.time[-1].dt.strftime("%Y-%m-%d").item()}')
+        for var_name,da in ds.data_vars.items():
 
-            
+            dtype = da.dtype
+            new_kind = dtype.kind
+            old_kind  = dtypes.get(var_name)
+            if old_kind is not None:
+                old_kind = old_kind.kind
+            else:
+                dtypes[var_name] = dtype # store the dtype for later.
+            kind_change = (old_kind  is not None) and old_kind != new_kind
+            if kind_change:
+                my_logger.warning(f"Var: {var_name} has different kinds {old_kind} and {dtype.kind} in different datasets. Fixing")
+                ds[var_name] = da.fillna(default_fill_values[old_kind]).astype(dtypes.get(var_name))
+
+
+                #breakpoint()
+            if var_name in fill_values: # already got it. So, nothing else to do.
+                continue
+            fill_values[var_name] = default_fill_values[dtype.kind]
+
+
+
     merged = xarray.concat(datasets, dim=concat_dim,data_vars='all',
                            join='outer',
-                           fill_value=fill_value,coords='minimal').sortby('time')
+                           fill_value=fill_values,coords='minimal').sortby('time')
+    # Fix conversions and add encodings to merged dataset.
+    for var_name,dtype in dtypes.items():
+        if dtype.kind == 'i':  # integery
+            fv = merged.attrs.get('null_value',fill_value_int)
+            if merged[var_name].dtype.kind != 'i':
+                my_logger.warning(f"Var: {var_name} expected to be int but is {merged[var_name].dtype}. Fixing.")
+                merged[var_name] = merged[var_name].fillna(fv).astype(dtype) # fix
 
 
-    return merged # retrun the merged dataset
+        elif dtype.kind in ['S','U'] : # stringy
+            fv = merged.attrs.get('null_value',fill_value_str)
+            if merged[var_name].dtype.kind not in ['S','U']:
+                my_logger.warning(f"Var: {var_name} expected to be stringy but is {merged[var_name].dtype}")
+                merged[var_name] = merged[var_name].fillna(fv).astype(dtype)
+        else: # anything else no encoding needed.
+            fv = None
+
+        if fv is not None:
+            # set attrs. write_out makes use of this.
+            merged[var_name].attrs['null_value'] = fv
+
+    return merged # return the merged dataset
         
-    
+def set_fill_null(da:xarray.DataArray) -> xarray.DataArray:
+    """(
+    set  values == da.attrs['_FillValue'] to np.nan (which converts da to float type)
+    if da.attrs['_FillValue'] is not set then da is just returned.
+    Args:
+        da: dataArray
 
+    Returns: dataArray
+
+    """
+    fv = da.attrs.get('null_value')
+    if fv is not None:
+        da = da.where(da != fv)
+    return da
