@@ -136,7 +136,8 @@ if __name__ == '__main__':
     my_logger = ausLib.process_std_arguments(args,files=[out_radar])  # setup the logging
     my_logger.info(f"Input dir: {args.input_dir}  Output file: {out_radar}")
     out_radar.parent.mkdir(exist_ok=True, parents=True)  # make directory if it doesn't exist.
-
+    if not args.input_dir.is_dir():
+        raise FileNotFoundError(f"Input directory {args.input_dir} does not exist or is not a directory")
     input_files = list(args.input_dir.glob('*.nc'))
     in_radar = sorted(input_files)
     my_logger.info(f'Processing {len(in_radar)} files')

@@ -55,21 +55,21 @@ def empty_ds(example_da: xarray.DataArray, resample_prd: typing.List[str],
 
 
 ## summary_process def
-def summary_process(data_array: xarray.DataArray,
+def summary_process(data_set: xarray.Dataset,
                     mean_resample: typing.Union[typing.List[str], str,None] = None,
                     time_dim: str = 'time',
                     threshold: typing.Optional[float] = None,
-                    base_name: typing.Optional[str] = None,
+                    rain_var: typing.Optional[str] = 'rain_rate',
                     min_fract_avg: float = 1.0,
                     max_sample_resolution: typing.Optional[pd.Timedelta] = None,
                     subsample: typing.Optional[pd.Timedelta] = None) -> typing.Optional[xarray.Dataset]:
     f"""
-    Process data_array for max (and mean & time of max).
+    Process data_set for max (and mean & time of max).
 
     Args:
-        data_array: dataArray to be processed. 
+        data_set: dataSet to be processed. 
         mean_resample: the resample period(s) to generate means. If not provided then resample prd is 1h
-        base_name: basename to be used. If not provided then long_name in attrs of data_array will be used. 
+        rain_var:  
         time_dim: the name of the time dimension
         threshold: the threshold above which var is used in *_thresh dataArrays. 
         min_fract_avg: minimum fraction of data that must be available for a time period. 
@@ -82,20 +82,20 @@ def summary_process(data_array: xarray.DataArray,
 
 
     Returns:dataset containing summary values. These are:
-         max_"base_name", time_max_"base_name",  mean_"base_name", median_"base_name",
+         max_"rain_var", time_max_"rain_var",  mean_"rain_var", median_"rain_var",
          max, time of max, mean, median for values from resampled values. 
-          median_"base_name"_thresh median for values > rain_threshold.
+          median_"rain_var"_thresh median for values > rain_threshold.
           mean_rate_thresh mean for values > rain_thresh
     Also includes some count values.
-            f'count_raw_{base_name}_thresh: number of values above threshold before resampling
-            f'count_raw_{base_name}: number of raw values in time period.
-            f'count_{base_name}': count of resampled samples  
-            f'count_max_{base_name}': max number of samples in resample. 
+            f'count_raw_{rain_var}_thresh: number of values above threshold before resampling
+            f'count_raw_{rain_var}: number of raw values in time period.
+            f'count_{rain_var}': count of resampled samples  
+            f'count_max_{rain_var}': max number of samples in resample. 
             :param subsample: 
 
 
     """
-
+    data_array = data_set[rain_var]
     time_bounds = [data_array[time_dim].min().values, data_array[time_dim].max().values]
     # if subsampling gen times
     if subsample:  # want to subsample the data.
@@ -115,35 +115,32 @@ def summary_process(data_array: xarray.DataArray,
         mean_resample = ['1h']
     if isinstance(mean_resample, str):
         mean_resample = [mean_resample]
-    if base_name is None:
-        base_name = data_array.attrs.get('long_name')
-        if base_name is None:  # raise an error
-            raise ValueError('base_name not provided and not in data_array.attrs["long_name"]')
+
 
     # set up empty result
-    vars_to_gen = [f"max_{base_name}", f"median_{base_name}", f"mean_raw_{base_name}",
-                   f'mean_{base_name}', f'count_raw_{base_name}', f'count_raw_miss_{base_name}'
+    vars_to_gen = [f"max_{rain_var}", f"median_{rain_var}", f"mean_raw_{rain_var}",
+                   f'mean_{rain_var}', f'count_raw_{rain_var}', f'count_raw_miss_{rain_var}'
                    ]
     if threshold is not None:  # add on threshold vars
-        vars_to_gen += [f"median_{base_name}_thresh", f"count_raw_{base_name}_thresh",
-                        f"mean_{base_name}_thresh", f"count_{base_name}_thresh"]
+        vars_to_gen += [f"median_{rain_var}_thresh", f"count_raw_{rain_var}_thresh",
+                        f"mean_{rain_var}_thresh", f"count_{rain_var}_thresh"]
     # list of variables that won't have resample_prd included.
     no_resample_vars = [var for var in vars_to_gen if 'raw' in var]
     no_resample_vars += ['time_bounds', 'sample_resolution']
 
     result = empty_ds(data_array.isel({time_dim: 0}, drop=True), mean_resample,
-                      vars_to_gen, f"time_max_{base_name}",
+                      vars_to_gen, f"time_max_{rain_var}",
                       no_resample_vars=no_resample_vars)
     # add in counts of samples
     dummy = xarray.DataArray(data=np.repeat(np.nan, len(mean_resample)),
                              coords=dict(resample_prd=mean_resample))
     for n in ['count', 'expected_samples']:  # any other vars that are time only for resample prds.
-        result[f'{n}_{base_name}'] = dummy
+        result[f'{n}_{rain_var}'] = dummy
     # and time_bounds
     result['time_bounds'] = time_bounds
     count_raw = data_array[time_dim].count()
-    result[f'count_raw_{base_name}'] = count_raw
-    result[f'count_raw_miss_{base_name}'] = data_array.isnull().sum(time_dim)
+    result[f'count_raw_{rain_var}'] = count_raw
+    result[f'count_raw_miss_{rain_var}'] = data_array.isnull().sum(time_dim)
     # add in time resolution and complain (but continue) if have values diff from median
     td = data_array.time.diff(time_dim)
     time_resoln = td.median().values
@@ -182,9 +179,9 @@ def summary_process(data_array: xarray.DataArray,
         my_logger.debug('Computing threshold raw count')
         var_thresh_count = (data_array > threshold).sum(time_dim, skipna=True, min_count=1, keep_attrs=True)
         var_thresh_count.attrs.update(long_name=f'# times  >{threshold}')
-        result[f'count_raw_{base_name}_thresh'] = var_thresh_count
+        result[f'count_raw_{rain_var}_thresh'] = var_thresh_count
     var_mean = data_array.mean(time_dim, skipna=True, keep_attrs=True)
-    result[f'mean_raw_{base_name}'] = var_mean
+    result[f'mean_raw_{rain_var}'] = var_mean
     list_resamp_result = []  # list of datasets for each resample prd.
     for mn_resamp in mean_resample:
         rr = result.sel(resample_prd=mn_resamp).drop_vars(
@@ -220,14 +217,14 @@ def summary_process(data_array: xarray.DataArray,
             m = mean_resamp > threshold  # mask for  threshold.
             mean_resamp_thresh = mean_resamp.where(m)
             count_thresh = m.sum(time_dim)
-            count_thresh.attrs['long_name'] = f'Count of {base_name} {mean_resample} > {threshold} '
+            count_thresh.attrs['long_name'] = f'Count of {rain_var} {mean_resample} > {threshold} '
             median_thresh = mean_resamp_thresh.median(time_dim, keep_attrs=True, skipna=True)
             mean_thresh = mean_resamp_thresh.mean(time_dim, keep_attrs=True, skipna=True)
 
             rr.update({
-                f"median_{base_name}_thresh": median_thresh,
-                f"mean_{base_name}_thresh": mean_thresh,
-                f"count_{base_name}_thresh": count_thresh
+                f"median_{rain_var}_thresh": median_thresh,
+                f"mean_{rain_var}_thresh": mean_thresh,
+                f"count_{rain_var}_thresh": count_thresh
             })
         my_logger.debug(f'Computed threshold vars for {mn_resamp}')
         max_mean_resamp = mean_resamp.max(time_dim, keep_attrs=True, skipna=True)
@@ -236,12 +233,12 @@ def summary_process(data_array: xarray.DataArray,
         mean_mean_resamp = mean_resamp.mean(time_dim, keep_attrs=False, skipna=True)
 
         rr.update({
-            f"max_{base_name}": max_mean_resamp,
-            f"median_{base_name}": median_mean_resamp,
-            f"mean_{base_name}": mean_mean_resamp,
-            f"time_max_{base_name}": time_max_resamp,
-            f'count_{base_name}': count_enough_samples,
-            f"expected_samples_{base_name}": expected_samps
+            f"max_{rain_var}": max_mean_resamp,
+            f"median_{rain_var}": median_mean_resamp,
+            f"mean_{rain_var}": mean_mean_resamp,
+            f"time_max_{rain_var}": time_max_resamp,
+            f'count_{rain_var}': count_enough_samples,
+            f"expected_samples_{rain_var}": expected_samps
         })
         # check everything is finite
         bad_vars = []
@@ -264,16 +261,16 @@ def summary_process(data_array: xarray.DataArray,
     for k in variables:
         if k.startswith("time_"):
             comp = k.split('_')[1]
-            result[k].attrs['long_name'] = 'time of ' + comp + " " + base_name
+            result[k].attrs['long_name'] = 'time of ' + comp + " " + rain_var
             result[k].encoding.update(units='minutes since 1990-01-01T00:00')
         elif k.endswith("thresh"):
             comp = k.split('_')[0]
-            result[k].attrs['long_name'] = comp + " " + base_name + f'  > {threshold}'
+            result[k].attrs['long_name'] = comp + " " + rain_var + f'  > {threshold}'
         elif ('sample' in k) or (k in ['time_bounds']):  # vars to leave alone!
             pass
         else:
             comp = str(k).split('_')[0]
-            result[k].attrs['long_name'] = comp + " " + base_name
+            result[k].attrs['long_name'] = comp + " " + rain_var
 
     result['threshold'] = threshold
     result['max_fraction'] = min_fract_avg
@@ -283,6 +280,19 @@ def summary_process(data_array: xarray.DataArray,
     time.attrs['long_name'] = 'Time'
     result = result.expand_dims({time_dim: [time.values]})
     result.attrs.update(data_array.attrs)  # preserve initial metadata.
+    # attribute variables have dimension ancil_time in them. There should only be one value.
+    attr_vars = [var for var in data_set.data_vars if 'ancil_time' in data_set[var].dims]
+    attr_var = data_set[attr_vars].isel(ancil_time=0)
+    attr_var = attr_var.expand_dims(time=result.time) # add in time dim
+    result = result.merge(attr_var)  # merge in attributes data.
+    # now grab some extra vars from the initial data_set.
+    vars = [var for var in data_set.data_vars   if ( time_dim in data_set[var].dims) and (var != rain_var)]
+    vars_time = data_set[vars].mean(time_dim, keep_attrs=True).expand_dims(time=result.time)
+    my_logger.debug(f'Adding mean of {vars} to result')
+    result = result.merge(vars_time)
+    # drop unwanted ancil_time
+    result = result.drop_vars('ancil_time')
+
     my_logger.info(f"Summaries computed for  {time_str} {memory_use()}")
     return result
 
@@ -597,7 +607,8 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     drop_vars = ['error', 'x_bounds', 'y_bounds', 'proj', 'doppler_velocity']  # variables not to read for data
     fld_info = ausLib.read_zip(zip_files[0], drop_variables=drop_vars_first, coarsen=coarsen,
                         first_file=True, parallel=True, region=region).rename(valid_time='ancil_time')
-
+    fld_info = fix_spatial_units(fld_info) # convert x,y to m from km. This is done here as it is only done once and not for every zip file.
+    fld_info = fld_info.drop_vars('n2', errors='ignore')#.rename(valid_time='time').sortby('time')
     ds = []
 
 
@@ -621,7 +632,7 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     # merge seems to generate huge memory footprint so just copy across the data from fld_info
 
     ds = ds.drop_vars('n2', errors='ignore')
-    fld_info = fld_info.drop_vars('n2', errors='ignore')#.rename(valid_time='time').sortby('time')
+
     for v in fld_info.data_vars:
         if v not in ds.data_vars:
             ds[v] = fld_info[v]
@@ -633,7 +644,6 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     ds = ausLib.add_long_lat_coords(ds)
     for c in ['longitude', 'latitude']:
         ds[c]= ds[c].expand_dims(dim='ancil_time', axis=0).assign_coords(ancil_time=ds.ancil_time.values)
-
     return ds
 
 def mask_anaprop(radar_ds:xarray.Dataset,anaprop:xarray.DataArray) -> xarray.Dataset:
@@ -680,18 +690,12 @@ if __name__ == "__main__":
     parser.add_argument('--dbz_range', nargs=2, type=float, default=[15., 55.],
                         help='range for dbz ref. '
                              'Values below are set to 0 when converting DBZ to rainfall; above to missing')
-    parser.add_argument('--write_full', action='store_true',
-                        help='Write out full datasets after coarsening. Will be written out to site_full/filename')
     parser.add_argument('--region', nargs=4, type=float, help='Region to extract data for as x0 x1 y0 y1')
     parser.add_argument('--min_fract_avg', type=float,
                         help='Minimum fraction of data present when generating averages',
                         default=1.0)
     parser.add_argument('--threshold', type=float,
-                        help='Threshold for reflectivity. Used in threshold vars', default=0.5) # TODO remove
-    parser.add_argument('--extract_coords_csv',
-                        help="""CSV file with coordinates (Longitude & Latitude) to extract data for.
-                        CSV file should be readable with ausLib.read_gsdr_csv.
-                        Data will be put in outdir/site_coord/filename""")
+                        help='Threshold for reflectivity. Used in threshold vars', default=0.5) #
     parser.add_argument('--subsample', type=pd.Timedelta,
                         help='Timedelta to sub-sample to -- should be parsed by pd.Timedelta')
 
@@ -774,21 +778,7 @@ if __name__ == "__main__":
     outdir.mkdir(parents=True, exist_ok=True)
     my_logger.info(f'Output directory is {outdir}')
 
-
-    outdir_full = None
-    out_coord_dir = None
-    if args.write_full:
-        outdir_full = outdir.parent / (outdir.name + '_full')
-        outdir_full.mkdir(parents=True, exist_ok=True)
-        my_logger.info(f'Full data will be written to {outdir_full}')
-    coord_df = None
-    if args.extract_coords_csv:  # data going out
-        coord_df = ausLib.read_gsdr_csv(args.extract_coords_csv)
-        out_coord_dir = outdir.parent / (outdir.name + '_coord')
-        out_coord_dir.mkdir(parents=True, exist_ok=True)
-        my_logger.info(f'Extracted coord data will be written to {out_coord_dir}')
-    extra_attrs.update(outdir=str(outdir), outdir_full=str(outdir_full), out_coord_dir=str(out_coord_dir),
-                       site=args.site)
+    extra_attrs.update(outdir=str(outdir),   site=args.site)
     drop_vars_first = ['error', 'reflectivity']  # variables not to read for meta info
     drop_vars = ['error', 'x_bounds', 'y_bounds', 'proj']  # variables not to read for data
     if args.coarsen:
@@ -857,18 +847,13 @@ if __name__ == "__main__":
 
             # compute summaries
 
-            basename = 'rain_rate'
-            summary_data = summary_process(ds[basename], mean_resample=args.resample,
+            summary_data = summary_process(ds, mean_resample=args.resample,
                                            threshold=args.threshold,
-                                           base_name=basename,
+                                           rain_var='rain_rate',
                                            min_fract_avg=args.min_fract_avg,
                                            subsample=args.subsample,
                                            max_sample_resolution=args.max_sample_resolution)
             my_logger.info(f"computed month of summary data {memory_use()}")
-            attr_var = ds.drop_vars([basename, f'{basename}_speckle', 'error'],
-                                    errors='ignore').mean('time', keep_attrs=True)
-            attr_var = attr_var.expand_dims(time=summary_data.time)
-            summary_data = summary_data.merge(attr_var)  # merge in attributes data.
             min_res = summary_data.sample_resolution.dt.seconds / 60.
             # check sample resolution is reasonable
             if min_res < 4:
@@ -879,16 +864,3 @@ if __name__ == "__main__":
             my_logger.info(f'Wrote summary data to {outpath} {ausLib.memory_use()}')
 
 
-            if args.write_full:  # write out the full file.
-                full_file = outdir_full / file
-                ausLib.write_out(ds, full_file, time_unit=time_unit, extra_attrs=extra_attrs)
-                my_logger.info(f'Wrote full data to {full_file} {ausLib.memory_use()}')
-
-            if args.extract_coords_csv:  # write out co-ords
-                coord_file = out_coord_dir / file
-                radar_proj = ausLib.radar_projection(ds.proj.attrs)
-                coord_da = ausLib.data_array_station_match(ds[basename], radar_proj, coord_df)
-                att = attr_var.drop_vars(['longitude', 'latitude', 'y_bounds', 'x_bounds']).squeeze('time', drop=True)
-                masked_ds = att.merge(coord_da).drop_dims(['x', 'y'])  # drop the time dimension and merge in the coord
-                ausLib.write_out(masked_ds, coord_file, time_unit=time_unit, extra_attrs=extra_attrs)
-                my_logger.info(f'Wrote coord data to {coord_file} {ausLib.memory_use()}')

@@ -178,7 +178,7 @@ class TestProcessReflectivity(unittest.TestCase):
 
 
         cls.sample_zip =ausLib.hist_ref_dir/"46/2021/46_20210101.gndrefl.zip"
-        cls.sample_rainfield3 = ausLib.rainfields3_dir/"46/2024/46_20240101.gndrefl.zip"
+        cls.sample_rainfield3 = ausLib.rainfields3_dir/"46/2024/gndrefl/46_20240101.gndrefl.zip"
 
         cls.sample_levels = np.array([0.0, 1.0, 2.0], dtype=float)
         cls.example_da = xarray.DataArray(
@@ -269,7 +269,7 @@ class TestProcessReflectivity(unittest.TestCase):
         # Process a cached raw dataset so repeated test runs avoid ZIP IO.
         with use_cached_radar_reader():
             raw = process_reflectivity.read_radar_zip_file(self.sample_zip,concat_dim='valid_time')
-
+        self.assertNotIn('ancil_time', raw.coords) # should not be in coords as no ancil time
         ds = process_reflectivity.process_radar_file(raw, (0.0272, 0.653), dbz_ref_limits=(0, 55.), check_finite=True)
         # expect to have more nans than raw as get nans from values > upper dbz_ref_limits
         expected_count_nan = int(raw.reflectivity.isnull().sum() + (raw.reflectivity > 55.0).sum())
@@ -293,6 +293,7 @@ class TestProcessReflectivity(unittest.TestCase):
             f"min_value: {min_value:.3f} min_rain {min_rain:.3f} max_value: {max_value:.1f} max_rain {max_rain:.1f} mm/hr")
 
         ds = process_reflectivity.process_radar_file(raw, (0.0272, 0.653), dbz_ref_limits=(0, 55.), check_finite=True, coarsen=dict(x=4, y=4))
+
         # Expect to have 150 x 150 points after coarsening from 500m to 2km over 150x150km box
         self.assertEqual(ds.x.size, 150)
         self.assertEqual(ds.y.size, 150)
@@ -364,6 +365,8 @@ class TestProcessReflectivity(unittest.TestCase):
 
 
 
+
+
     def test_read_multi_zip_files(self):
         zip_files = sorted(self.sample_zip.parent.glob("*.zip"))[0:4] # just want 4 files
 
@@ -373,10 +376,16 @@ class TestProcessReflectivity(unittest.TestCase):
             ds = process_reflectivity.read_multi_zip_files(zip_files,(0.0272, 0.653),dbz_ref_limits=(0, 55.),
                                                            coarsen=dict(x=4, y=4),
                                                            region=dict(x=slice(-50,50),y=slice(-50,50)))
+
         # Expect to have 100 x 100 points after coarsening from 500m to 2km over 100 km box
         self.assertEqual(ds.x.size, 50)
         self.assertEqual(ds.y.size, 50)
-        #
+        # check bounds are also sensible and have no nans.
+        for var in ['x_bounds','y_bounds']:
+            self.assertIn(var, ds.data_vars)
+            self.assertEqual(ds[var].shape,(50,1,2))
+            self.assertFalse(np.isnan(ds[var]).any())
+
 
         self.assertEqual(ds.ancil_time.size,1) # should be 1 ancil time for all files.
         self.assertTrue(ds.time.size > 0.9*24*12*len(zip_files)) #  N days, 5-minute data (24*12) and at least 90% there.
@@ -406,7 +415,7 @@ class TestProcessReflectivity(unittest.TestCase):
         with use_cached_radar_reader():
             example  = process_reflectivity.read_radar_zip_file(self.sample_zip,concat_dim='valid_time',first_file=True,)
 
-        # get maeta data to test specifying levels.
+        # get meta data to test specifying levels.
         ds = xarray.open_dataset(ausLib.data_dir / 'site_data/Adelaide_metadata/Adelaide_2021_metadata.nc')
 
         levels = ds.rapic_DBZLVL.sel(time=example.valid_time, method='nearest')
@@ -437,7 +446,20 @@ class TestProcessReflectivity(unittest.TestCase):
         median_mean_resamp = mean_resamp.median(time_dim, keep_attrs=False, skipna=True).where(~bad,drop=True)
         mean_mean_resamp = mean_resamp.mean(time_dim, keep_attrs=False, skipna=True).where(~bad,drop=True)
         # now to run the processing.
-        processed_ds = process_reflectivity.summary_process(month.rain_rate,base_name='rain_rate',min_fract_avg=0.5)
+        processed_ds = process_reflectivity.summary_process(month, rain_var='rain_rate', min_fract_avg=0.5)
+        self.assertNotIn('ancil_time', processed_ds.coords)  # should not be in coords as no ancil time
+        for v in ['count_rain_rate_missing','count_rain_rate_high']:
+            self.assertIn(v, processed_ds.data_vars)
+            self.assertEqual(dict(processed_ds[v].sizes),dict(time=1))
+        # and variables we expect to have dims.
+        for v in ['max','median','mean','time_max']:
+            vv = v+"_rain_rate"
+            self.assertEqual(dict(processed_ds[vv].sizes),dict(time=1,resample_prd=1,x=50,y=50),msg=f"Expected {vv} to have dims time,resample_prd,x,y")
+        self.assertEqual(dict(processed_ds.count_rain_rate.sizes),dict(time=1,resample_prd=1))
+        self.assertEqual(dict(processed_ds.expected_samples_rain_rate.sizes),dict(resample_prd=1,time=1))
+        self.assertEqual(dict(processed_ds.x_bounds.sizes),dict(x=50, bounds=2,time=1))
+        self.assertEqual(dict(processed_ds.y_bounds.sizes), dict(y=50, bounds=2, time=1))
+
         # these are all the results of processing the first month of data.
         # verify the max 1h at a point is correct.
         indx = dict(x=30,y=30)

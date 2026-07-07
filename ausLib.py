@@ -151,9 +151,10 @@ def extract_rgn(radar_ds: xarray.Dataset) -> typing.Dict[str, slice]:
     """
     # extract the region used from the meta-data though need to reverse  y
     rgn = [v for v in radar_ds.attrs['program_args'] if v.startswith('region:')]
-    if rgn: # got a region
+
+    if rgn != ['region: None']: # got a region
         rgn=rgn[0]
-        rgn = np.array(ast.literal_eval(rgn.split(':')[1].strip()))  # thanks chatgpt fot this
+        rgn = np.array(ast.literal_eval(rgn.split(':')[1].strip()))  # thanks chatgpt for this
         # convert to m from km
         rgn *= 1000.
         rgn = dict(x=slice(*rgn[0:2]), y=slice(*rgn[-1:-3:-1]))  # need to reverse the y index.
@@ -726,8 +727,8 @@ def read_zip(path: pathlib.Path | str,
             nd = v[d].size
             v = v.sortby(d).drop_duplicates(d)  # sort and remove duplicates for this dim.
             if v[d].size != nd:
-                my_logger.warning(f'Removed duplicates for {var} on {d} from {path} size was {nd} and is now {v[d].size}')
-                breakpoint()
+                raise ValueError(f'Removed duplicates for {var} on {d} from {path} size was {nd} and is now {v[d].size}')
+
 
         result[var] = v
     my_logger.debug(f'Sorted variables {list(result.keys())} ')
@@ -740,7 +741,7 @@ def read_zip(path: pathlib.Path | str,
             units = lc_none(radar_dataset[v].attrs, 'units')
             std_name = lc_none(radar_dataset[v].attrs, 'standard_name')
             if std_name != 'equivalent_reflectivity_factor':
-                ValueError(f'Std name for reflectivity is {std_name} not equivalent_reflectivity_factor')
+                raise ValueError(f'Std name for reflectivity is {std_name} not equivalent_reflectivity_factor')
             # count number of missing values but only for reflectivity data
             miss_var = 'count_' + str(v) + '_missing'
             vars_non_time = set(list(radar_dataset[v].dims)) - {concat_dim}
