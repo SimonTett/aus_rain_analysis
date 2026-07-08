@@ -1069,6 +1069,7 @@ class CovariateDistribution:
 
         Returns:
             CovariateDistribution and fit_info dict, or parameter tuple when return_params=True.
+            parameter tuple is (loc_coefficients, mu_coefficients, dist_shape, AIC, neg_log_likelihood, KS)
 
         Returns fields:
             n_samples: number of samples used to fit the data
@@ -1154,7 +1155,6 @@ class CovariateDistribution:
             guess,
         )
 
-        print(distribution.name,guess)
 
         # 4) Reduce the full coefficient blocks to the optimizer vector.
         initial_guess, func, restore, args = cls._reduce_func(
@@ -1216,10 +1216,13 @@ class CovariateDistribution:
             raise_error=raise_error,
         )
         if return_params:
+            shp = cov_dist.shape
+            if not isinstance(shp,np.ndarray):
+                shp = np.array([shp])
             return (
                 cov_dist.loc_coefficients,
                 cov_dist.mu_coefficients,
-                cov_dist.shape,
+                shp,
                 fit_info["AIC"],
                 fit_info["neg_log_likelihood"],
                 fit_info["KS"],
@@ -1566,7 +1569,9 @@ def _attach_wrappers(target_cls):
 # Attach wrappers to the class
 _attach_wrappers(CovariateDistribution)
 
-def dist_fit_wrapper(y:np.ndarray, X_loc:np.ndarray,X_mu:np.ndarray,
+def dist_fit_wrapper(y:np.ndarray,
+                     X_loc:typing.Optional[np.ndarray],
+                     X_mu:typing.Optional[np.ndarray],
                      weights:typing.Optional[np.ndarray],
                      guess_c,guess_loc,guess_mu,
                      distribution:scipy.stats.rv_continuous = scipy.stats.norm,
@@ -1604,10 +1609,10 @@ def xarray_dist_fit(
     Fit a distribution  to xarray data
 
     :param data_array: dataArray for which GEV is to be fit
-    :param dist: distribution to fit Should be a scipy.stats.rv_continuous dist. Default is normal distribution.
-    :param X_loc: design matrix for the location parameters.  Last dimension will be used for the fit coefficient dimensions.
+    :param distribution: distribution to fit Should be a scipy.stats.rv_continuous dist. Default is normal distribution.
+    :param X_loc: Design matrix for the location parameters.  The last dimension will be used for the fit coefficient dimensions.
       If None will be set a 1D unit matrix.
-    :param X_mu: design matrix for the mu parameters. mu = log(scale). Should be compatible with X_loc.
+    :param X_mu: Design matrix for the mu parameters. mu = log(scale). Should be compatible with X_loc.
       If None will be set to X_loc
     :param guess  Either dataSet of initial guess or dict of np.ndarrays.  If None left alone.
           Should contain:
@@ -2035,6 +2040,28 @@ if __name__ == "__main__":
         assert  np.allclose(np.exp(fit_dist.mu_coefficients), np.array([fit_std[-1]]),rtol=rtol)
         if dist.shapes is not None:
             assert np.allclose(fit_dist.shape, fit_std[0:-2],rtol=0.1)
+
+
+        ## see if x-array functionality works
+        n_samples= 500
+        dist = scipy.stats.genextreme
+        fdist = dist(0.1,loc=10,scale=1)
+        data = fdist.rvs(size=n_samples)
+        expect_params = dist.fit(data)
+        # test the numpy wrapper
+        params = dist_fit_wrapper(data,None,None, None,
+                                  None,None,None,
+                                  distribution=dist)
+        assert np.allclose(params[2],expect_params[0:-2],rtol=rtol)
+        assert np.allclose(params[0],expect_params[-2],rtol=rtol)
+        assert np.allclose(np.exp(params[1]),expect_params[-1],rtol=rtol)
+        assert len(params)==6
+
+        data = xarray.DataArray(data,dims=['index'],coords={'index':np.arange(n_samples)})
+        result = xarray_dist_fit(data,distribution=dist,dim='index')
+        assert np.allclose(result.location.values,expect_params[-2],rtol=rtol)
+        assert np.allclose(np.exp(result.mu.values),expect_params[-1],rtol=rtol)
+        assert np.allclose(result.shape.values,expect_params[0:-2],rtol=0.1)
 
 
 
