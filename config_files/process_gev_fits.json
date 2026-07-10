@@ -1,10 +1,10 @@
 {
     "comment": "Configuration for process_gev_fits.py",
-    "memory": "20GB",
+    "memory": "30GB",
     "memory_comment": "look to need 12-14 Gbytes",
     "time": "02:00:00",
     "time_comment": "Should take a wee bit over an hour  on 4 cores",
-    "cpus": 8,
+    "cpus": 4,
     "cpus_comment":"Number of CPUs to use. Only relevant if using dask. Asking for lots of memory so might as well have cores too",
     "mode":"cpu",
     "mode_comment":"Mode to use. cpu forr cpu heavy/io for io heavy. Code needs fixing to use this",
