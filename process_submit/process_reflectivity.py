@@ -11,9 +11,29 @@ import pandas as pd
 import multiprocessing
 
 
-
-
 ##
+
+def extract_dbzlvl(metadata:xarray.Dataset) -> xarray.DataArray:
+    """
+
+    Args:
+        metadata: dataset of metadata info
+
+    Returns:
+
+    """
+    quantize_levels = metadata.rapic_DBZLVL.load().rename(dict(rapic_DBZLVL_index='qlevel'))  # now have quantize_levels
+
+
+    floor = xarray.DataArray(
+        np.full((quantize_levels.sizes["time"], 1), -32.0),
+        dims=("time", 'qlevel'),
+        coords={"time": quantize_levels["time"], "qlevel": [-1]},
+    )
+    quantize_levels = xarray.concat([quantize_levels, floor], dim="qlevel")
+    quantize_levels = quantize_levels.sortby('qlevel').rename(time='valid_time')  # sort by qlevel and rename time,
+    return quantize_levels
+
 def empty_ds(example_da: xarray.DataArray, resample_prd: typing.List[str],
              non_time_variables: typing.Union[typing.List[str], str],
              vars_time: typing.Union[typing.List[str], str],
@@ -56,7 +76,7 @@ def empty_ds(example_da: xarray.DataArray, resample_prd: typing.List[str],
 
 ## summary_process def
 def summary_process(data_set: xarray.Dataset,
-                    mean_resample: typing.Union[typing.List[str], str,None] = None,
+                    mean_resample: typing.Union[typing.List[str], str, None] = None,
                     time_dim: str = 'time',
                     threshold: typing.Optional[float] = None,
                     rain_var: typing.Optional[str] = 'rain_rate',
@@ -69,12 +89,12 @@ def summary_process(data_set: xarray.Dataset,
     Args:
         data_set: dataSet to be processed. 
         mean_resample: the resample period(s) to generate means. If not provided then resample prd is 1h
-        rain_var:  
+        rain_var:  The name of the rain variable to be processed
         time_dim: the name of the time dimension
         threshold: the threshold above which var is used in *_thresh dataArrays. 
         min_fract_avg: minimum fraction of data that must be available for a time period. 
           If less than this then the time period is dropped.
-        If not provided All _thresh vars will be empty
+            If not provided All _thresh vars will be empty
         subsample: if set then resample the data to this period. If None then no resampling is done.
         max_sample_resolution: maximum sample resolution. 
           If set and the sample resolution is greater than max_sample_resolution 
@@ -91,7 +111,7 @@ def summary_process(data_set: xarray.Dataset,
             f'count_raw_{rain_var}: number of raw values in time period.
             f'count_{rain_var}': count of resampled samples  
             f'count_max_{rain_var}': max number of samples in resample. 
-            :param subsample: 
+    And the mean calibration value for the month. 
 
 
     """
@@ -115,7 +135,6 @@ def summary_process(data_set: xarray.Dataset,
         mean_resample = ['1h']
     if isinstance(mean_resample, str):
         mean_resample = [mean_resample]
-
 
     # set up empty result
     vars_to_gen = [f"max_{rain_var}", f"median_{rain_var}", f"mean_raw_{rain_var}",
@@ -253,7 +272,7 @@ def summary_process(data_set: xarray.Dataset,
     if len(list_resamp_result) > 0:  # some  data to process
 
         rr = xarray.concat(list_resamp_result, dim='resample_prd')
-        rr = rr.assign_coords(resample_prd=[str(s) for s in rr['resample_prd'].values]) # fix the coord values.
+        rr = rr.assign_coords(resample_prd=[str(s) for s in rr['resample_prd'].values])  # fix the coord values.
         result.update(rr)
 
     # sort out meta-data.
@@ -282,16 +301,17 @@ def summary_process(data_set: xarray.Dataset,
     result.attrs.update(data_array.attrs)  # preserve initial metadata.
     # attribute variables have dimension ancil_time in them. There should only be one value.
     attr_vars = [var for var in data_set.data_vars if 'ancil_time' in data_set[var].dims]
-    attr_var = data_set[attr_vars].isel(ancil_time=0)
-    attr_var = attr_var.expand_dims(time=result.time) # add in time dim
-    result = result.merge(attr_var)  # merge in attributes data.
+    if attr_vars:
+        attr_var = data_set[attr_vars].isel(ancil_time=0)
+        attr_var = attr_var.expand_dims(time=result.time)  # add in time dim
+        result = result.merge(attr_var)  # merge in attributes data.
     # now grab some extra vars from the initial data_set.
-    vars = [var for var in data_set.data_vars   if ( time_dim in data_set[var].dims) and (var != rain_var)]
+    vars = [var for var in data_set.data_vars if (time_dim in data_set[var].dims) and (var != rain_var)]
     vars_time = data_set[vars].mean(time_dim, keep_attrs=True).expand_dims(time=result.time)
     my_logger.debug(f'Adding mean of {vars} to result')
     result = result.merge(vars_time)
     # drop unwanted ancil_time
-    result = result.drop_vars('ancil_time')
+    result = result.drop_vars('ancil_time',errors='ignore')
 
     my_logger.info(f"Summaries computed for  {time_str} {memory_use()}")
     return result
@@ -349,7 +369,7 @@ def quantize_to_levels(values, levels):
     return out
 
 
-def xarray_quantize(dataArray:xarray.DataArray, levels:np.ndarray) -> xarray.DataArray:
+def xarray_quantize(dataArray: xarray.DataArray, levels: xarray.DataArray) -> xarray.DataArray:
     """
 
     Args:
@@ -362,29 +382,40 @@ def xarray_quantize(dataArray:xarray.DataArray, levels:np.ndarray) -> xarray.Dat
     Output array has the same shape as the input dataArray and retains its attributes.
 
     """
+    level_dims = tuple(dim for dim in levels.dims if dim not in dataArray.dims)
+    if len(level_dims) == 0:
+        raise ValueError(f"levels must have at least one dimension not in {dataArray.dims}")
+    elif len(level_dims) > 1:
+        raise ValueError(f"levels must have at most one dimension {levels.dims} not in {dataArray.dims}")
+    level_dim = level_dims[0]
+    # speed things up by specifiying the input core dims on the dataArray as those dims not in levels.
+    # this reduces the number of calls to quantize_to_levels
+    da_dims =  list(set(dataArray.dims)-set(levels.dims))
     quant = xarray.apply_ufunc(
         quantize_to_levels,
         dataArray,
-        kwargs={"levels": levels},
+        levels,
+        input_core_dims=[da_dims, [level_dim]],
+        output_core_dims=[da_dims],
+        vectorize=True,
         dask="parallelized",
         output_dtypes=[float],
         keep_attrs=True,
     )
     hist = quant.attrs.get("history", "")
     hist += " Quantized using quantize_to_levels"
-    quant.attrs.update(history=hist,levels=levels.tolist())
+    quant.attrs.update(history=hist, levels=np.unique(levels).tolist())
     return quant
 
 
-
 def read_radar_zip_file(path: pathlib.Path | str,
-                        reflectivity_var:str = 'reflectivity',
-                 concat_dim: str = 'valid_time',
-                 first_file: bool = False,
-                 region: typing.Optional[dict[str, slice]] = None,
-                 **load_kwargs
-                 ) -> typing.Optional[xarray.Dataset]:
-        """
+                        reflectivity_var: str = 'reflectivity',
+                        concat_dim: str = 'valid_time',
+                        first_file: bool = False,
+                        region: typing.Optional[dict[str, slice]] = None,
+                        **load_kwargs
+                        ) -> typing.Optional[xarray.Dataset]:
+    """
         Read radar zip file and do some sanity checks.
 
         :param path: path to zip file to be read in
@@ -396,75 +427,77 @@ def read_radar_zip_file(path: pathlib.Path | str,
 
         :return:dataset or None
         """
-        if isinstance(path, str):
-            path = pathlib.Path(path)  # convert to a path
 
-        if not path.exists():
-            raise ValueError(f"{path} does not exist")
-        radar_dataset = ausLib.read_radar_zipfile(path, first_file=first_file,
-                                           concat_dim=concat_dim, region=region,
-                                           **load_kwargs)
+    if isinstance(path, str):
+        path = pathlib.Path(path)  # convert to a path
 
-        # drop cases where entire field is missing
-        if radar_dataset is None:  # no data retrieved.
-            my_logger.warning(f'No data for {path}')
-            return None
-        if reflectivity_var not in radar_dataset.variables:
-            raise KeyError(f"{reflectivity_var} not in radar dataset")
-        ref = radar_dataset[reflectivity_var]
-        L = ref.isnull().all(['x', 'y'])
-        if L.sum() > 0:
-            bad_times = L[concat_dim][L]
-            my_logger.warning(f'All data missing for times: {bad_times.values[[0, -1]]}')
-            for time in bad_times:
-                my_logger.debug(f'All data missing for time {time}')
-            radar_dataset = radar_dataset.where(~L, drop=True)
-        if len(radar_dataset) == 0:
-            my_logger.warning(f'No data for {path}')
-            return None
+    if not path.exists():
+        raise ValueError(f"{path} does not exist")
+    radar_dataset = ausLib.read_radar_zipfile(path, first_file=first_file,
+                                              concat_dim=concat_dim, region=region,
+                                              attrs_to_dataArray=['calibration_estimate'],
+                                              # add calibration_estimate to dataArray.
+                                              **load_kwargs)
 
-        # do some checks and count missing data for reflectivity
-        with xarray.set_options(keep_attrs=True):
-            units = ausLib.lc_none(ref.attrs, 'units')
-            if units != 'dbz':
-                raise  ValueError(f"Expected units to dbz not {units}")
-            std_name = ausLib.lc_none(ref.attrs, 'standard_name')
-            if std_name != 'equivalent_reflectivity_factor':
-                ValueError(f'Std name for reflectivity is {std_name} not equivalent_reflectivity_factor')
-            # count number of missing values but only for reflectivity data
-            miss_var = 'count_' + str(reflectivity_var) + '_missing'
-            vars_non_time = set(list(ref.dims)) - {concat_dim}
-            mv = ref.isnull()
-            mv = mv.sum(vars_non_time)
-            mv = mv.assign_attrs(units='', extra='Count of missing values')
-            radar_dataset[miss_var] = mv
+    # drop cases where the entire field is missing
+    if radar_dataset is None:  # no data retrieved.
+        my_logger.warning(f'No data for {path}')
+        return None
+    if reflectivity_var not in radar_dataset.variables:
+        raise KeyError(f"{reflectivity_var} not in radar dataset")
+    ref = radar_dataset[reflectivity_var]
+    L = ref.isnull().all(['x', 'y'])
+    if L.sum() > 0:
+        bad_times = L[concat_dim][L]
+        my_logger.warning(f'All data missing for times: {bad_times.values[[0, -1]]}')
+        for time in bad_times:
+            my_logger.debug(f'All data missing for time {time}')
+        radar_dataset = radar_dataset.where(~L, drop=True)
+    if len(radar_dataset) == 0:
+        my_logger.warning(f'No data for {path}')
+        return None
 
-        radar_dataset = fix_spatial_units(radar_dataset)
+    # do some checks and count missing data for reflectivity
+    with xarray.set_options(keep_attrs=True):
+        units = ausLib.lc_none(ref.attrs, 'units')
+        if units != 'dbz':
+            raise ValueError(f"Expected units to dbz not {units}")
+        std_name = ausLib.lc_none(ref.attrs, 'standard_name')
+        if std_name != 'equivalent_reflectivity_factor':
+            ValueError(f'Std name for reflectivity is {std_name} not equivalent_reflectivity_factor')
+        # count number of missing values but only for reflectivity data
+        miss_var = 'count_' + str(reflectivity_var) + '_missing'
+        vars_non_time = set(list(ref.dims)) - {concat_dim}
+        mv = ref.isnull()
+        mv = mv.sum(vars_non_time)
+        mv = mv.assign_attrs(units='', extra='Count of missing values')
+        radar_dataset[miss_var] = mv
+
+    radar_dataset = fix_spatial_units(radar_dataset)
+
+    return radar_dataset  # and return it.
 
 
-        return radar_dataset # and return it.
-
-def process_radar_file(radar_dataset:xarray.Dataset,
-                       to_rain:tuple[float,float],
-                       reflectivity_var:str = 'reflectivity',
-                       time_dim:str = 'valid_time',
-                       calibration: typing.Union[float,xarray.DataArray] = None,
-                       quantize_levels:typing.Union[np.ndarray,xarray.DataArray,None] = None,
+def process_radar_file(radar_dataset: xarray.Dataset,
+                       to_rain: tuple[float, float],
+                       reflectivity_var: str = 'reflectivity',
+                       time_dim: str = 'valid_time',
+                       calibration: typing.Optional[xarray.DataArray | float] = None,
+                       quantize_levels: typing.Optional[xarray.DataArray] = None,
                        dbz_ref_limits: typing.Optional[tuple[float, float]] = None,
                        coarsen: typing.Optional[dict[str, int]] = None,
                        coarsen_method: ausLib.type_cm = 'mean',
-                       bounds_vars: tuple[str,str] = ('y_bounds', 'x_bounds'),
-                       check_finite:bool = True) -> xarray.Dataset:
-
+                       bounds_vars: tuple[str, str] = ('y_bounds', 'x_bounds'),
+                       check_finite: bool = True) -> xarray.Dataset:
     """
     Process data retrieved from a radar zipfile. Converts reflectivity to rain rate and coarsens the data if requested.
     Args:
-        radar_dataset: dataset to be processed
+        radar_dataset: dataset to be processed (which will be modified)
         to_rain: convert reflectivity to rain using these co-efficients.
         reflectivity_var: Name of reflectivity variability
         time_dim:: Name of time dimension
-        calibration:  Apply calibration correction. Value is **subtracted** from reflectivity. If a dataArray is provided, then values close to time are used.
-          Values below -32 dbz are set to -32dbz. If radar_dataset has a calibration_estimate attribute, using calibration will generate an error.
+        calibration:  Apply calibration correction. Value is **subtracted** from reflectivity.
+          Values below -32 dbz are set to -32dbz. If radar_dataset has a calibration_estimate, using calibration will generate an error.
         dbz_ref_limits: limits for dbz. Values below bottom are set 0 when converting to rain. Values above top are set to nan.
         coarsen:  dict of coarsening dims
         coarsen_method: How to coarsen (mean or median)
@@ -487,57 +520,46 @@ def process_radar_file(radar_dataset:xarray.Dataset,
     """
     # check reflectivity var is OK
     ref = radar_dataset[reflectivity_var]
-    radar_dataset  = radar_dataset.drop_vars(reflectivity_var)
+    radar_dataset = radar_dataset.drop_vars(reflectivity_var)
     units = ref.attrs['units']
     std_name = ref.attrs['standard_name']
-    if not (units == 'dBZ' and  std_name == 'equivalent_reflectivity_factor'):
+    if not (units == 'dBZ' and std_name == 'equivalent_reflectivity_factor'):
         my_logger.warning(f"Reflectivity var {reflectivity_var} has units {units} and std_name {std_name}")
         raise ValueError(f"Units should be dbz and std_name equivalent_reflectivity_factor not {units} and {std_name}")
 
     # add calibration info (if present) to reflectivity. calibration needed if quantizing data.
-    calibration_estimate = radar_dataset.attrs.get('calibration_estimate')
-    if calibration_estimate is not None:
-        calibration_estimate = float(calibration_estimate)
-    ref.attrs['calibration']=calibration_estimate # store calibration.
+    calibration_estimate = radar_dataset.get('calibration_estimate')
+    if calibration_estimate is not None and calibration is not None:
+        raise ValueError(f'Cannot apply calibration  when calibration_estimate {calibration_estimate} is set')
+    elif calibration_estimate is None and calibration is None:
+        raise ValueError(f'No calibration provided and no calibration_estimate in dataset')
+    elif calibration is not None:
+        ref = (ref - calibration).clip(-32., None)  # apply the calibration clipping at -32 dBZ.
+        radar_dataset[
+            'calibration_estimate'] = calibration  # we use calibration_estimate to record the calibration that was applied.
+        ref.attrs['history'] = ref.attrs.get('history', '') + f' Calibration  applied to reflectivity'
+    else:
+        ref.attrs['history'] = ref.attrs.get('history',
+                                             '') + f' Existing Calibration already  included in reflectivity'
 
-
-    if quantize_levels is not None: # quantize levels?
-        # Note this will not get back the original data as some clipping may have been done to the reflectivity data. And data is interpolated.
-        if isinstance(quantize_levels, xarray.DataArray):  # if a dataArray and so time varying, then extract the levels from it.
-            quantize_levels = quantize_levels.sel(time=ref[time_dim].values[0], method='nearest',
-                                                  tolerance=pd.Timedelta('16D'))
-            quantize_levels = quantize_levels[quantize_levels.notnull()].values
-
-
-        # modify levels by correction and then apply clip to -32.
-        quantize_levels = np.append(quantize_levels, -32.)
-        if calibration_estimate is not None: # modify levels by correction and then clip at lower end to -32 dBZ
-            quantize_levels = quantize_levels - calibration_estimate
-        quantize_levels = np.clip(quantize_levels, -32., None)
-        quantize_levels = np.unique(quantize_levels)
+    if quantize_levels is not None:  # quantize levels?
+        calibration_estimate = radar_dataset.calibration_estimate
+        values = quantize_levels.isel(qlevel=0, drop=True)
+        if (values != -32.0).any():
+            raise ValueError(f'All quantize_levels must start with -32.0 not {values.values}')
+        if time_dim in quantize_levels.dims:
+            time_v = calibration_estimate[time_dim]
+            quantize_levels = quantize_levels.sel(indexers={time_dim: time_v}, method='nearest').assign_coords({time_dim: time_v})
+        quantize_levels = quantize_levels - calibration_estimate  # calibration_estimate
+        quantize_levels = quantize_levels.clip(-32.0, None)
 
         ref = xarray_quantize(ref, quantize_levels)
 
-        my_logger.debug(f'Quantized {reflectivity_var} to levels {quantize_levels} using calibration  {calibration_estimate}')
-
-    if calibration is not None:  # apply calibration adjustment if provided.
-        if calibration_estimate is not None:
-            raise ValueError(f'Cannot apply calibration correction when calibration_estimate {calibration_estimate} is already set in dataset. '
-                             f'Remove calibration_estimate from dataset or set calibration to None')
-        if isinstance(calibration, xarray.DataArray):  # if a dataArray and so time varying, then extract the levels from it.
-            calibration = float(calibration.sel(time=ref[time_dim].values[0], method='nearest',
-                                                  tolerance=pd.Timedelta('16D')))
-        ref = (ref - calibration).clip(-32., None)  # apply calibration and clip, at the lower end, to -32
-        my_logger.debug(f'Applied calibration correction of {calibration} to {reflectivity_var}')
-        ref  = ref.assign_attrs(calibration=calibration)
-        #raise NotImplementedError('Calibration not yet tested')
-        my_logger.debug(f'Applied calibration correction of {calibration} to {reflectivity_var} and clipped at -32 dbz')
-
-
+        my_logger.debug(f'Quantized {reflectivity_var} ')
 
     # Work out places below and above thresholds and set values above the upper threshold to nan.
     L0 = None
-    if (dbz_ref_limits is not None) :
+    if (dbz_ref_limits is not None):
         L0 = ref < dbz_ref_limits[0]
         L1 = ref > dbz_ref_limits[1]
         vars_non_time = set(list(L1.dims)) - {time_dim}
@@ -548,22 +570,24 @@ def process_radar_file(radar_dataset:xarray.Dataset,
 
         if L1.sum() > 0:  # got some values above the max thresh
             ref = ref.where(~L1, other=np.nan)  # above threshold nan
-            my_logger.debug(f'Set {L1.values.sum():,} values above {dbz_ref_limits[1]} to missing for {reflectivity_var}')
+            my_logger.debug(
+                f'Set {L1.values.sum():,} values above {dbz_ref_limits[1]} to missing for {reflectivity_var}')
     #ref = 10 ** (ref / 10.)  # convert from DBZ to Z
     #ref.attrs['units'] = 'mm**6/m**3' # in case we want to make rain conversion optional.
-    ref = np.log10(to_rain[0])+ (ref/10 * to_rain[1])   # convert to log rain rate. /10 because reflectivity in decibels. log_10 of the scaling.
-    ref = 10**ref # from log rain to rain rate. Hopefully slightly faster, and more accurate, than doing conversion to Z then doing power law conversion.
+    ref = np.log10(to_rain[0]) + (ref / 10 * to_rain[
+        1])  # convert to log rain rate. /10 because reflectivity in decibels. log_10 of the scaling.
+    ref = 10 ** ref  # from log rain to rain rate. Hopefully slightly faster, and more accurate, than doing conversion to Z then doing power law conversion.
     ref.attrs.update(units='mm/h', standard_name='rainfall_rate',
-                     long_name='Rainfall_rate computed from ' +  ref.attrs.get('long_name', ''))
+                     long_name='Rainfall_rate computed from ' + ref.attrs.get('long_name', ''))
     my_logger.debug(f'Converted {reflectivity_var} to rain rate using {to_rain}')
     if L0 is not None:
-        ref = ref.where(~L0, other=0.0).assign_attrs( zero_dbz=dbz_ref_limits[0])  # below threshold 0
+        ref = ref.where(~L0, other=0.0).assign_attrs(zero_dbz=dbz_ref_limits[0])  # below threshold 0
         my_logger.debug(f'Set {L0.values.sum():,} values below  {dbz_ref_limits[0]} to 0 ')
 
-    radar_dataset[reflectivity_var] = ref # put it back in. coarsen will now handle it
+    radar_dataset[reflectivity_var] = ref  # put it back in. coarsen will now handle it
     if coarsen is not None:  # coarsen the data
         radar_dataset = ausLib.coarsen_ds(radar_dataset, coarsen, bounds_vars=bounds_vars,
-                                   coarsen_method=coarsen_method, check_finite=check_finite)
+                                          coarsen_method=coarsen_method, check_finite=check_finite)
     # fix names -- having converted reflectivity to  rain_rate
     variables = [v for v in radar_dataset.data_vars if reflectivity_var in v]
     for v in variables:
@@ -573,18 +597,18 @@ def process_radar_file(radar_dataset:xarray.Dataset,
         my_logger.debug(f'Renamed {v} to {newname}')
     radar_dataset = radar_dataset.drop_vars(variables).compute()
 
-
     return radar_dataset
+
 
 ##
 def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
-                         to_rain:tuple[float,float],
+                         to_rain: tuple[float, float],
                          coarsen: typing.Optional[typing.Dict[str, int]] = None,
                          coarsen_method: ausLib.type_cm = 'mean',
                          dbz_ref_limits: typing.Optional[typing.Tuple[float, float]] = None,
                          region: typing.Optional[typing.Dict[str, slice]] = None,
-                         calibration: typing.Union[float,xarray.DataArray,None] = None,
-                         quantize_levels:typing.Union[np.ndarray,xarray.DataArray,None] = None,
+                         calibration: typing.Optional[xarray.DataArray] = None,
+                         quantize_levels: typing.Optional[xarray.DataArray] = None,
                          ) -> xarray.Dataset:
     """
 
@@ -595,10 +619,10 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     :param coarsen_method: method to use when coarsening
       See process_radar_file for details of how this is applied to reflectivity in dBZ.
     :param dbz_ref_limits: If provided a tuple of lower  and upper limits.
-    See process_radar_file for details of how this is applied to reflectivity in dBZ.
+       See process_radar_file for details of how this is applied to reflectivity in dBZ.
     :param region: region in m to extract from each zip file. See read_radar_zip_file for details of how this is applied
-    :param to_rain:
-    :param calibration:
+    :param calibration: DataArray containing calibration information. Will use calibration_estimate in readin dataset
+      and fail if calibration_estimate exists and calibration_estimate is not provided.
     :return:
     """
 
@@ -606,22 +630,28 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     drop_vars_first = ['error', 'reflectivity', 'doppler_velocity']  # variables not to read for meta info
     drop_vars = ['error', 'x_bounds', 'y_bounds', 'proj', 'doppler_velocity']  # variables not to read for data
     fld_info = ausLib.read_zip(zip_files[0], drop_variables=drop_vars_first, coarsen=coarsen,
-                        first_file=True, parallel=True, region=region).rename(valid_time='ancil_time')
-    fld_info = fix_spatial_units(fld_info) # convert x,y to m from km. This is done here as it is only done once and not for every zip file.
-    fld_info = fld_info.drop_vars('n2', errors='ignore')#.rename(valid_time='time').sortby('time')
+                               first_file=True, parallel=True, region=region).rename(valid_time='ancil_time')
+    fld_info = fld_info.isel(ancil_time=[0])  # want the first index only
+    fld_info = fld_info.drop_vars('n2', errors='ignore')  #.rename(valid_time='time').sortby('time')
+    fld_info = fix_spatial_units(
+        fld_info)  # convert x,y to m from km. This is done here as it is only done once and not for every zip file.
     ds = []
-
 
     for zip_file in zip_files:
         dd = read_radar_zip_file(zip_file, region=region,
                                  drop_variables=drop_vars, concat_dim='valid_time', combine='nested')
         # This will load all the data.
-        if dd is None: # nothing back
+        if dd is None:  # nothing back
             continue
         # process the data read in.
-        dd = process_radar_file(dd, to_rain, quantize_levels=quantize_levels,coarsen=coarsen,coarsen_method=coarsen_method,
-                                dbz_ref_limits=dbz_ref_limits, calibration=calibration,check_finite=True)
+        if calibration is not None:
+            calibration = calibration.sel(valid_time=dd.valid_time, method="nearest", tolerance=pd.Timedelta("5D"))
+            if calibration.isnull().any():
+                raise ValueError(f'Some Calibrations for {zip_file} are null.')
 
+        dd = process_radar_file(dd, to_rain, quantize_levels=quantize_levels, coarsen=coarsen,
+                                coarsen_method=coarsen_method,
+                                dbz_ref_limits=dbz_ref_limits, calibration=calibration, check_finite=True)
 
         ds.append(dd)
         my_logger.info(f"Read in {zip_file} {len(dd.valid_time)} files {ausLib.memory_use()}")
@@ -643,10 +673,11 @@ def read_multi_zip_files(zip_files: typing.List[pathlib.Path],
     # add in the long/lat coords
     ds = ausLib.add_long_lat_coords(ds)
     for c in ['longitude', 'latitude']:
-        ds[c]= ds[c].expand_dims(dim='ancil_time', axis=0).assign_coords(ancil_time=ds.ancil_time.values)
+        ds[c] = ds[c].expand_dims('ancil_time').drop_vars(['longitude','latitude'],errors='ignore')
     return ds
 
-def mask_anaprop(radar_ds:xarray.Dataset,anaprop:xarray.DataArray) -> xarray.Dataset:
+
+def mask_anaprop(radar_ds: xarray.Dataset, anaprop: xarray.DataArray) -> xarray.Dataset:
     """
     Mask radar_ds where anaprop is False. Returns a new dataset with the same variables as radar_ds but with timestamps removed where anaprop
     :param radar_ds: dataset to mask by anaprop. Must have a time dimension
@@ -654,13 +685,13 @@ def mask_anaprop(radar_ds:xarray.Dataset,anaprop:xarray.DataArray) -> xarray.Dat
 
     anaprop is interpolated by nearest neighbour time values to the times of the radar_ds
     """
-    times =radar_ds.time.values
-    anaprop = anaprop.sel(time=times,method='nearest').assign_coords(time=times) # reindex anaprop to radar_ds times. Use nearest neighbour interpolation.
+    times = radar_ds.time.values
+    anaprop = anaprop.sel(time=times, method='nearest').assign_coords(
+        time=times)  # reindex anaprop to radar_ds times. Use nearest neighbour interpolation.
     anaprop.load()
-    result = radar_ds.where(~anaprop, drop=True) # remove anaprop affected times
+    result = radar_ds.where(~anaprop, drop=True)  # remove anaprop affected times
     my_logger.info(f'Anaprop filter: # orig times: {len(radar_ds.time)}, now: {len(result.time)}')
     return result
-
 
 
 ##
@@ -675,7 +706,8 @@ if __name__ == "__main__":
     parser.add_argument('outdir', type=pathlib.Path,
                         help='output directory. Will be created if it does not exist. If not set will be cwd()/site ',
                         nargs='?')
-    parser.add_argument('--indir', type=pathlib.Path, help='input directory. If not provided will point to appropriate directory'),
+    parser.add_argument('--indir', type=pathlib.Path,
+                        help='input directory. If not provided will point to appropriate directory'),
     parser.add_argument('--years', nargs='+', type=int, help='List of years to process',
                         default=range(2020, 2023))
     parser.add_argument('--months', nargs='+', type=int, help='list of months to process', default=range(1, 13))
@@ -695,7 +727,7 @@ if __name__ == "__main__":
                         help='Minimum fraction of data present when generating averages',
                         default=1.0)
     parser.add_argument('--threshold', type=float,
-                        help='Threshold for reflectivity. Used in threshold vars', default=0.5) #
+                        help='Threshold for reflectivity. Used in threshold vars', default=0.5)  #
     parser.add_argument('--subsample', type=pd.Timedelta,
                         help='Timedelta to sub-sample to -- should be parsed by pd.Timedelta')
 
@@ -706,7 +738,7 @@ if __name__ == "__main__":
                         help='Path to a metadata file. Used when --quantize_levels is supplied with no levels and also provides calibration values.')
     parser.add_argument('--quantize_levels', type=float, nargs='*', default=None, metavar='LEVEL',
                         help='Levels to quantize to. If supplied with no LEVEL values, infer levels from --metadata_file.')
-    parser.add_argument('--anaprop',type=pathlib.Path,
+    parser.add_argument('--anaprop', type=pathlib.Path,
                         help='Netcdf file containing anaprop data. anaprop variable should be anaprop. Will also modify outdir to include _anaprop if outdir not defined')
 
     ausLib.add_std_arguments(parser)
@@ -716,12 +748,12 @@ if __name__ == "__main__":
     # set up indir if not provided
     site_number = f'{site_numbers[args.site]:d}'
     indir = args.indir
-    if indir is None and args.rainfields3 :  # gadie path is different for rainfields3
-        indir = ausLib.rainfields3_dir/site_number
+    if indir is None and args.rainfields3:  # gadie path is different for rainfields3
+        indir = ausLib.rainfields3_dir / site_number
     elif indir is None:
-        indir = ausLib.hist_ref_dir/site_number
+        indir = ausLib.hist_ref_dir / site_number
     else:
-       pass # using provided folder
+        pass  # using provided folder
 
     if not indir.exists():
         raise FileNotFoundError(f'Input directory {indir} does not exist')
@@ -734,23 +766,30 @@ if __name__ == "__main__":
     if args.metadata_file is not None:
         if not args.metadata_file.exists():
             raise FileNotFoundError(f'Metadata file {args.metadata_file} does not exist')
-        metadata = xarray.open_dataset(args.metadata_file) # let xarray deal with errors etc. File nto existing better handled sep.
+        metadata = xarray.open_dataset(  args.metadata_file)  # let xarray deal with errors etc.
+        # File nto existing better handled sep.
 
     # deal with quantize levels
-    if args.quantize_levels == [] and metadata is  None:
-            parser.error("--quantize_levels with no LEVEL values requires --metadata_file")
+    if args.quantize_levels == [] and metadata is None:
+        parser.error("--quantize_levels with no LEVEL values requires --metadata_file")
 
     elif args.quantize_levels is not None:
-        quantize_levels:np.ndarray = np.array(np.unique(args.quantize_levels))
+        qlevels = args.quantize_levels
+        qlevels += [-32.]  # in case not provided.
+        quantize_levels = np.unique(qlevels)  # unique should sort things
+        quantize_levels = xarray.DataArray(quantize_levels, dims='qlevels',
+                                           coords=dict(qlevels=np.arange(len(quantize_levels))),
+                                           name='quantize_levels')  # now have qunatize_levels
     elif metadata is not None:
-        quantize_levels:xarray.DataArray =metadata['rapic_DBZLVL'].load() # now have qunatize_levels
+        quantize_levels = extract_dbzlvl(metadata)
     else:
         quantize_levels = None
 
-    # i rainfields3 need metadata as use that to apply calibration.
-    if args.rainfields3 and metadata is None:
-        raise ValueError('Need metadata file with calibration when using rainfields3')
-
+    # rainfields3 needs calibration file.
+    if args.rainfields3:
+        calibration = ausLib.read_calib(site_number)
+    else:
+        calibration = None
 
     # print out all the arguments and add them to attributes of the final dataset.
 
@@ -758,27 +797,26 @@ if __name__ == "__main__":
                        utc_time=pd.Timestamp.now('UTC').isoformat(),
                        program_args=[f'{k}: {v}' for k, v in vars(args).items()],
                        site=args.site, dbz_range=args.dbz_range, min_fract_avg=args.min_fract_avg,
-                       to_rain = args.to_rain,indir=indir.as_posix())
+                       to_rain=args.to_rain, indir=indir.as_posix(), use_calibration=(calibration is not None), )
 
     if args.coarsen is not None:
         extra_attrs.update(coarsen=args.coarsen, coarsen_method=args.coarsen_method)
 
-    to_rain = tuple(args.to_rain)
-    dbz_ref_limits:tuple[float,float] = float(args.dbz_range[0]),float(args.dbz_range[1])
-
+    to_rain = tuple(args.to_rain)[0:2]
+    dbz_ref_limits: tuple[float, float] = float(args.dbz_range[0]), float(args.dbz_range[1])
 
     my_logger.info(f'resample periods are: {args.resample}')
 
     outdir = args.outdir
     if outdir is None:
-        outdir = pathlib.Path.cwd()/args.site
+        outdir = pathlib.Path.cwd() / args.site
         if args.anaprop:
-            outdir = outdir.parent/(outdir.name+'_anaprop') # add _anaprop onto dir name
+            outdir = outdir.parent / (outdir.name + '_anaprop')  # add _anaprop onto dir name
 
     outdir.mkdir(parents=True, exist_ok=True)
     my_logger.info(f'Output directory is {outdir}')
 
-    extra_attrs.update(outdir=str(outdir),   site=args.site)
+    extra_attrs.update(outdir=str(outdir), site=args.site)
     drop_vars_first = ['error', 'reflectivity']  # variables not to read for meta info
     drop_vars = ['error', 'x_bounds', 'y_bounds', 'proj']  # variables not to read for data
     if args.coarsen:
@@ -790,16 +828,13 @@ if __name__ == "__main__":
         my_logger.info(f'Region is {region}')
     else:
         region = None
-    calibration = None
-    if args.rainfields3:
-        my_logger.info('Loading rainfields3 bias adjustment')
-        calibration = metadata.calibration_offset.load() # load the calibration info.
 
     if args.anaprop:
         ds_anaprop = xarray.open_dataset(args.anaprop)
         if ds_anaprop.attrs['site'] != args.site:
-            raise ValueError(f"Site: {ds_anaprop.attrs['site']} in anaprop file {args.anaprop} does not match site argument {args.site}")
-        anaprop =ds_anaprop['anaprop'] # Loading happens for the chunk we need when filtering is done.
+            raise ValueError(
+                f"Site: {ds_anaprop.attrs['site']} in anaprop file {args.anaprop} does not match site argument {args.site}")
+        anaprop = ds_anaprop['anaprop']  # Loading happens for the chunk we need when filtering is done.
         # check site
         my_logger.info(f'Loaded anaprop data from {args.anaprop} with {len(anaprop.time)} time steps')
     for year in args.years:
@@ -814,8 +849,6 @@ if __name__ == "__main__":
                 file = f'hist_gndrefl_{year:04d}_{month:02d}_rain.nc'
                 data_dir = indir / f'{year:04d}'
 
-
-
             zip_files = sorted([pathlib.Path(p) for p in data_dir.glob(pattern)])
             if len(zip_files) == 0:
                 my_logger.info(f'No files found for   {data_dir}/{pattern} in {data_dir} {ausLib.memory_use()}')
@@ -827,23 +860,19 @@ if __name__ == "__main__":
                 my_logger.warning(f'{outpath} exists  skipping processing. Use --overwrite')
                 continue
 
-
-            ds = read_multi_zip_files(zip_files,to_rain,
+            ds = read_multi_zip_files(zip_files, to_rain,
                                       dbz_ref_limits=dbz_ref_limits,
                                       quantize_levels=quantize_levels,
-                                  coarsen=coarsen, region=region,
-                                  coarsen_method=args.coarsen_method,
-                                  calibration=calibration)
+                                      coarsen=coarsen, region=region,
+                                      coarsen_method=args.coarsen_method,
+                                      calibration=calibration)
             my_logger.info(f'Loaded data for {year}-{month} {ausLib.memory_use()}')
 
             # handle anaprop
             if args.anaprop:
                 orig_times = len(ds.time)
-                ds = mask_anaprop(ds,anaprop=anaprop)
+                ds = mask_anaprop(ds, anaprop=anaprop)
                 my_logger.info(f'Filtered out anaprop data for {year}-{month} {ausLib.memory_use()}')
-
-
-
 
             # compute summaries
 
@@ -862,5 +891,3 @@ if __name__ == "__main__":
                 ValueError(f'large sample resolution {min_res} mins')
             ausLib.write_out(summary_data, outpath, time_unit=time_unit, extra_attrs=extra_attrs)
             my_logger.info(f'Wrote summary data to {outpath} {ausLib.memory_use()}')
-
-
