@@ -17,7 +17,6 @@ import zipfile
 
 import cartopy.crs as ccrs
 import cartopy.geodesic
-import matplotlib
 import matplotlib.pyplot as plt
 
 import requests
@@ -39,7 +38,6 @@ import logging
 import pandas as pd
 import typing
 import ast  # thanks chaptGPT co-pilot
-import numpy.random as random
 from matplotlib import dates
 import dask.distributed
 
@@ -85,11 +83,17 @@ reflectivity_to_rain =dict(
 )
 hostname = platform.node()
 data_dir = os.environ.get("AUSRAIN_DATA")
+if data_dir is None:
+    ## use dot_env to load an env and then check...
+    import dotenv
+    dotenv.load_dotenv()
+    data_dir = os.environ.get("AUSRAIN_DATA")
 if data_dir is not None:
     data_dir = pathlib.Path(data_dir)
     if not data_dir.is_dir():
         raise ValueError(f"{data_dir} is not a directory")
 else:
+
     raise AttributeError("Set AUSRAIN_DATA in your setup")
     
 if hostname.startswith('gadi'):  # aus super-computer
@@ -101,6 +105,7 @@ if hostname.startswith('gadi'):  # aus super-computer
     level1b_dir = pathlib.Path("/g/data/rq0/level_1b")
     agcd_rain_dir = pathlib.Path("/g/data/zv2/agcd/v2-0-2/precip/total/r001/01month/") # where the AGCD data lives
     era5_dir = pathlib.Path("/g/data/rt52/era5")
+    admin_dir = pathlib.Path("/g/data/rq0/admin")
     platform_name = 'gadi'
 elif hostname.startswith('ccrc'):  # CCRC desktop
     #data_dir = pathlib.Path("/home/z3542688/OneDrive/data/aus_radar_analysis/radar")
@@ -116,6 +121,7 @@ elif hostname.lower().startswith('geos'):  # School of geosciences managed lapto
     level1_dir = raw_radar_dir/"level_1/odim_pvol" # partial local copy of level 1 data.
     level1b_dir = raw_radar_dir/"level_1b" # partial local copy of level 1b data.
     era5_dir = data_dir/ f"ERA5_data" # local copy of ERA5_data.
+    admin_dir = raw_radar_dir/'admin'
     platform_name = 'geos'
     my_logger.warning("agcd_rain_dir not defined. ")
 elif '.geos.' in hostname.lower(): # geos linux machines
@@ -184,7 +190,7 @@ def gsdr_metadata(files: typing.Iterable[pathlib.Path]) -> pd.DataFrame:
     return df
 
 
-def utc_offset(lng: float = 0.0, lat: float = 50.0) -> (timedelta, str):
+def utc_offset(lng: float = 0.0, lat: float = 50.0) -> tuple[timedelta, str]:
     """
     Work out the standard time offset from UTC for specified lon/lat co-ord.
     TODO: consider passing in the times so can deal with changing timezones for location.
@@ -233,6 +239,26 @@ def utc_offset(lng: float = 0.0, lat: float = 50.0) -> (timedelta, str):
 
     return offset, timezone_str
 
+def read_calib(site_number:str) -> xarray.DataArray:
+    """
+    Read calibration data for a site
+    Args:
+        site_number: The number of the site for which to read calibration data
+
+    Returns:
+        xarray DataArray of calibration data
+
+    """
+
+    calib_file = admin_dir / f"calibration/z_cal/{site_number}_caldata_tv.csv"
+    if not calib_file.exists():
+        raise FileNotFoundError(f'Calibration file {calib_file} does not exist')
+    df = pd.read_csv(calib_file, index_col=0, parse_dates=True, names=['Calibration'])
+    series = df['Calibration']
+    # convert from pandas series to xarray dataArray
+    calibration = xarray.DataArray(series, dims=["valid_time"], name="calibration")
+    calibration = calibration.astype(float).assign_attrs(units='dBZ', long_name='Calibration used for reflectivity')
+    return calibration
 
 def read_gsdr_metadata(file: pathlib.Path) -> pd.Series:
     """
@@ -787,10 +813,6 @@ def read_zip(path: pathlib.Path | str,
                 my_logger.debug(f'Converted {v} to rain rate using {to_rain}')
 
     if coarsen is not None:  # coarsen the data
-        #if coarsen_cv_max is not None:
-        #    speckle_vars = ('reflectivity',)  # extra , as this is a 1 element tuple
-        #else:
-        #    speckle_vars = ()
         radar_dataset = coarsen_ds(radar_dataset, coarsen, bounds_vars=bounds_vars,
                                           coarsen_method=coarsen_method, check_finite=check_finite)#,
         #                                 speckle_vars=speckle_vars)
@@ -865,8 +887,8 @@ def read_radar_zipfile_old(
                 try:
                     ds = xarray.open_dataset(file, **load_args)
                     datasets.append(ds)
-                except Exception as e:
-                    my_logger.warning(f"Error reading in {file} {e} -- skipping")
+                except (IOError):
+                    my_logger.warning(f"Error reading in {file}  -- skipping")
             if len(datasets) == 0:
                 return None
             ds = xarray.concat(datasets, concat_dim)  #
@@ -917,6 +939,7 @@ def read_radar_zipfile(
         datatree:bool = False,
         attrs:bool = False,
         sort_coords:bool = True,
+        attrs_to_dataArray:typing.Optional[list[str]] = None,
         **load_kwargs
 ) -> typing.Optional[typing.Union[xarray.Dataset,xarray.DataTree,dict]]:
     """
@@ -931,6 +954,7 @@ def read_radar_zipfile(
       :param datatree -- If true read in data as a datatree.
       :param attrs: If True return only the attributes. Only works when first_file is True
       :param sort_coords -- If true sort co-ords to be monotonically increasing.
+      :param attrs_to_dataArray -- list of attributes to convert to dataArray. Only works when first_file is False
     :param **load_kwargs: kwargs to be passed to xarray.open_mfdataset
     Returns: xarray dataset or None if nothing successfully read.
 
@@ -956,7 +980,8 @@ def read_radar_zipfile(
         if key in load_args:
             load_args.pop(key)
     drop_vars = load_args.pop('drop_vars',[])
-    # as we are using hdf5netcdf reader drop_vars is not recognized  in open. So we need to drop these manually after opening.
+    # as we are using hdf5netcdf reader drop_vars is not recognized  in open.
+    # So we need to drop these manually after opening.
     if 'phony_dims' not in load_args:
         load_args['phony_dims'] = 'sort' # needed to stop warnings from xarray.open_dataset
 
@@ -975,6 +1000,17 @@ def read_radar_zipfile(
                 else:
                     ds = xarray.open_dataset(buf, engine='h5netcdf', **load_args)
                     ds = ds.drop_vars(drop_vars,errors='ignore')
+
+                    if attrs_to_dataArray is not None:
+                        vars_converted = []
+                        for var in attrs_to_dataArray:
+                            if var in ds.attrs:
+                                vars_converted+=[var]
+                                ds[var] = xarray.DataArray(float(ds.attrs.pop(var)),name=var)
+                        my_logger.debug(f'Converted {vars_converted} to dataArray')
+                    if sort_coords and (concat_dim in ds.coords):
+                        ds = ds.sortby(concat_dim)
+
                     if sort_coords:
                         # sort variables so all dimensions so are monotonically increasing.
                         result = dict()
@@ -1000,12 +1036,12 @@ def read_radar_zipfile(
                         raise ValueError('Following dimensions have zero length: ' + ','.join(bad_dims))
                 if (concat_dim not in ds.coords): # potentially fix time coords to avoid a UserWarning
                     # add in concat_dim to the coords.
-                    ds = ds.set_coords(concat_dim).expand_dims(concat_dim)
+                    ds = ds.set_coords(concat_dim).expand_dims(concat_dim)#.drop_vars(concat_dim,errors='ignore')
 
 
                 datasets.append(ds.load())  # materialise before buf goes away
                 ds.close()
-            except (OSError, ValueError) as e:
+            except (OSError, IOError) as e:
                 my_logger.warning(f"Error reading {name} from {path}: {e} -- skipping")
 
     if not datasets: # nothing found
@@ -2065,7 +2101,10 @@ def std_fig_axs(fig_num,
 
 
     my_logger.debug('mosaic_args: ' + str(mosaic_args))
-    fig, axes = plt.subplot_mosaic(mosaic,**mosaic_args)
+    # : tuple[, dict[typing.Hashable, matplotlib.axes.Axes]]
+    fig:matplotlib.figure.Figure
+    axes:dict[typing.Hashable, matplotlib.axes.Axes]
+    (fig, axes) = plt.subplot_mosaic(mosaic,**mosaic_args)
     if reduce_spline:  # remove the top and right spines
         for ax in axes.values():
             ax.spines['top'].set_visible(False)
