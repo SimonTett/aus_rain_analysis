@@ -77,8 +77,6 @@ class CovariateDistribution:
     """
 
     def __init__(self, c: typing.Optional[float] = None,
-                 X_loc: np.ndarray = None,
-                 X_mu: typing.Optional[np.ndarray] = None,
                  loc_coefficients: typing.Optional[np.ndarray] = None,
                  mu_coefficients: typing.Optional[np.ndarray] = None,
                  distribution:scipy.stats.rv_continuous = scipy.stats.norm):
@@ -88,10 +86,6 @@ class CovariateDistribution:
         Args:
             c  -- shape(s). Default None meaning no shape parameter.
 
-            X_loc: Design matrix for location (n_samples, n_loc_features).
-                   Typically, includes a column of ones for intercept.  If None  will be 1.
-            X_mu: Design matrix for mu (log scale) (n_samples, n_mu_features).
-                    If None will be 1.
 
             loc_coefficients: Coefficients for location linear predictor (length n_loc_features). If None, initialized to zeros.
             mu_coefficients: Coefficients for mu linear predictor (length n_mu_features). If None, initialized to loc_coefficients.
@@ -766,7 +760,7 @@ class CovariateDistribution:
         )
         neg_log_likelihood = resultObj.fun * len(y)
         AIC = 2 * (len(np.atleast_1d(resultObj.x))) + 2 * neg_log_likelihood
-        cov_dist = CovariateDistribution(dist_shape, X_loc, X_mu, loc_coefficients, mu_coefficients,
+        cov_dist = CovariateDistribution(dist_shape, loc_coefficients, mu_coefficients,
                                          distribution=distribution)
         if weights is not None:
             ks_result = None
@@ -789,7 +783,7 @@ class CovariateDistribution:
                 mu_coefficients[:] = np.nan
             if has_shape and fixed_shape is None:
                 dist_shape = np.nan
-            cov_dist = CovariateDistribution(dist_shape, X_loc, X_mu, loc_coefficients, mu_coefficients,
+            cov_dist = CovariateDistribution(dist_shape,  loc_coefficients, mu_coefficients,
                                              distribution=distribution)
             my_logger.warning(message)
 
